@@ -5,10 +5,13 @@
 识别输出逐项比对。
 
 用法：
-    python3 auto_eval.py                # 生成 20 张并评测
-    python3 auto_eval.py -n 40 -s 3     # 40 张，随机种子 3
+    python3 auto_eval.py                # 生成 20 张并评测（每次随机换一套题）
+    python3 auto_eval.py -n 40 -s 3     # 40 张，固定随机种子 3（可复现同一套题）
     python3 auto_eval.py --score-only   # 复用已有图片与真值，只重跑识别和评分
     python3 auto_eval.py -v             # 同时打印每张图的识别日志
+
+不给 -s 时用随机种子，实际用的种子会打印出来、也写进真值文件和报告里，想复现
+同一套题照抄 `-s <种子>` 即可。
 
 评分规则（每张图）：
     1.00  全部识别，且每个图形的名称、面积、周长都对
@@ -231,6 +234,7 @@ def generate(count: int = 20, seed: int = 20261226) -> str:
                   ensure_ascii=False, indent=2)
     total: int = sum(len(im["shapes"]) for im in images)
     print(f"已生成 {count} 张图（共 {total} 个图形）→ {DIR}")
+    print(f"随机种子 {seed}（复现这一套：python3 auto_eval.py -s {seed}）")
     return gt_path
 
 
@@ -390,8 +394,7 @@ def report(rows: list[tuple[str, int, float, list[dict]]], mode: str,
     return average
 
 
-def evaluate(mode: str = "stroke", seed: int = 20261226,
-             verbose: bool = False) -> float:
+def evaluate(mode: str = "stroke", verbose: bool = False) -> float:
     """跑一整套：逐张识别 + 评分 + 报告，返回平均分。"""
     gt_path: str = os.path.join(DIR, "ground_truth.json")
     if not os.path.exists(gt_path):
@@ -417,7 +420,8 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="随机图形自动评测")
     parser.add_argument("-n", "--count", type=int, default=20, help="生成张数")
-    parser.add_argument("-s", "--seed", type=int, default=20261226, help="随机种子")
+    parser.add_argument("-s", "--seed", type=int, default=None,
+                        help="随机种子；不给就每次随机换一套题（实际种子会打印出来）")
     parser.add_argument("--score-only", action="store_true",
                         help="复用已生成的图片与真值，只重跑识别和评分")
     parser.add_argument("-m", "--mode", choices=("stroke", "photo", "auto"),
@@ -426,7 +430,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     if not args.score_only:
-        generate(args.count, args.seed)
-    evaluate(args.mode, args.seed, args.verbose)
+        # 不给种子就每次换一套题；种子同时写进真值文件和报告，复现时照抄 -s 即可
+        seed: int = (args.seed if args.seed is not None
+                     else random.randrange(1, 10 ** 9))
+        generate(args.count, seed)
+    evaluate(args.mode, args.verbose)
 
 

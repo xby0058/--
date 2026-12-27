@@ -284,15 +284,19 @@ def draw_stats_panel(img, stats, font):
     panel_h = 36 + (len(stats) + 1) * line_h
     x0, y0 = w - panel_w - 10, 10
     overlay = img.copy()
-    cv2.rectangle(overlay, (x0, y0), (x0 + panel_w, y0 + panel_h), (0, 0, 0), -1)
+    cv2.rectangle(overlay, (x0, y0), (x0 + panel_w,
+                  y0 + panel_h), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.55, img, 0.45, 0, img)
-    img = put_chinese_text(img, "识别统计", (x0 + 12, y0 + 6), font, color=(255, 255, 255))
+    img = put_chinese_text(img, "识别统计", (x0 + 12, y0 + 6),
+                           font, color=(255, 255, 255))
     total = 0
     for i, (k, v) in enumerate(stats.items()):
         total += v
         color = SHAPE_COLORS.get(k, (255, 255, 255))
-        img = put_chinese_text(img, f"{k}: {v}", (x0 + 12, y0 + 32 + i * line_h), font, color=color)
-    img = put_chinese_text(img, f"总计: {total}", (x0 + 12, y0 + panel_h - line_h), font, color=(0, 255, 255))
+        img = put_chinese_text(
+            img, f"{k}: {v}", (x0 + 12, y0 + 32 + i * line_h), font, color=color)
+    img = put_chinese_text(
+        img, f"总计: {total}", (x0 + 12, y0 + panel_h - line_h), font, color=(0, 255, 255))
     return img
 
 
@@ -320,7 +324,8 @@ def detect_shapes(image_path, min_area_ratio=0.001, save=False, show=True):
     edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)  # 连接断裂边缘
 
     # 3. 寻找轮廓
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours, _ = cv2.findContours(
+        edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     stats = {}
     min_area = img_area * min_area_ratio
@@ -341,7 +346,8 @@ def detect_shapes(image_path, min_area_ratio=0.001, save=False, show=True):
         # 5. 自适应多边形拟合 + 去重顶点
         epsilon = 0.015 * hull_peri
         approx = cv2.approxPolyDP(hull, epsilon, True)
-        approx = merge_close_vertices(approx, threshold=max(3.0, hull_peri * 0.005))
+        approx = merge_close_vertices(
+            approx, threshold=max(3.0, hull_peri * 0.005))
         if len(approx) < 3:
             continue
 

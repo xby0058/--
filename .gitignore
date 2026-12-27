@@ -3,3 +3,4 @@ __pycache__/
 .screenshots/
 .trae/
 .vscode/
+autotest/

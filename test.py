@@ -934,8 +934,10 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
         print("提示：未指定 --px-per-cm 且未显示窗口，尺寸将以像素为单位输出。")
 
     # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
+    #    无法归类的图形不参与输出，直接丢弃
     loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
-    results: list[dict] = [analyze_shape(pts, scale) for pts in loops]
+    results: list[dict] = [res for res in (analyze_shape(pts, scale) for pts in loops)
+                           if res["name"] != "其他"]
 
     # 4. 控制台输出详情
     print_report(results, scale)

@@ -840,21 +840,23 @@ def prune_collinear(verts: np.ndarray, angle_tol: float = 162.0,
     return np.array(pts, dtype=np.float32)
 
 
-def extract_polygon(hull: np.ndarray, min_edge: float = 0.04) -> np.ndarray:
+def extract_polygon(hull: np.ndarray, min_edge: float = 0.04,
+                    max_vertices: int = 7,
+                    angle_tol: float = 162.0) -> np.ndarray:
     """从凸包提取多边形顶点：精度由细到粗试。
 
-    取第一个「顶点数在 3~7 且没有超短边」的结果：两个图形在一点相切时，切点
-    附近会挤出几个像素的小尖角，细化成一个 5 边形，其中一条边只有几十像素，
-    边长一悬殊就会把整个图形判成「其他」。短于周长 4% 的边按噪声处理，说明
-    当前精度切得太细，换粗一档再试。"""
+    取第一个「顶点数在 3~max_vertices 且没有超短边」的结果：两个图形在一点
+    相切时，切点附近会挤出几个像素的小尖角，细化成一个 5 边形，其中一条边
+    只有几十像素，边长一悬殊就会把整个图形判成「其他」。短于周长 4% 的边按
+    噪声处理，说明当前精度切得太细，换粗一档再试。"""
     peri: float = cv2.arcLength(hull, True)
     fallback: Optional[np.ndarray] = None
     for frac in (0.012, 0.018, 0.026, 0.036, 0.05):
         approx: np.ndarray = cv2.approxPolyDP(hull, frac * peri, True)
         approx = merge_close_vertices(approx, threshold=max(3.0, peri * 0.006))
         cand: np.ndarray = prune_collinear(
-            approx.reshape(-1, 2).astype(np.float32))
-        if not 3 <= len(cand) <= 7:
+            approx.reshape(-1, 2).astype(np.float32), angle_tol=angle_tol)
+        if not 3 <= len(cand) <= max_vertices:
             continue
         if fallback is None:
             fallback = cand
@@ -863,11 +865,102 @@ def extract_polygon(hull: np.ndarray, min_edge: float = 0.04) -> np.ndarray:
     return fallback if fallback is not None else cand
 
 
-def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
+def merge_short_edges(verts: np.ndarray, ratio: float = 0.30) -> np.ndarray:
+    """并掉圆角、倒角挤出来的短边（照片模式用）。
+
+    实物轮廓的角是圆的，拟合时一个圆角上会切出两个顶点、夹出一条几十像素
+    的短边；顶点数因此多一个，边长也悬殊，图形会被判成「其他」。把明显短于
+    中位边长的边两端并成一个顶点即可。"""
+    pts: list[np.ndarray] = [np.asarray(v, float) for v in verts.reshape(-1, 2)]
+    for _ in range(4):
+        n: int = len(pts)
+        if n <= 3:
+            break
+        edges: list[float] = [float(np.linalg.norm(pts[(i + 1) % n] - pts[i]))
+                              for i in range(n)]
+        shortest: int = int(np.argmin(edges))
+        if edges[shortest] >= ratio * float(np.median(edges)):
+            break
+        base: float = abs(cv2.contourArea(
+            np.array(pts, np.float32).reshape(-1, 1, 2)))
+        costs: list[float] = []
+        for drop in (shortest, (shortest + 1) % n):
+            trial = [pts[j] for j in range(n) if j != drop]
+            trial_area: float = abs(cv2.contourArea(
+                np.array(trial, np.float32).reshape(-1, 1, 2)))
+            costs.append(abs(base - trial_area))
+        target: int = shortest if costs[0] <= costs[1] else (shortest + 1) % n
+        del pts[target]
+    return np.array(pts, np.float32)
+
+
+def _polyline_distance(points: np.ndarray, poly: np.ndarray) -> float:
+    """轮廓点到闭合折线的平均距离。"""
+    p: np.ndarray = np.asarray(points, float)
+    q: np.ndarray = np.asarray(poly, float)
+    dmin: np.ndarray = np.full(len(p), np.inf)
+    for i in range(len(q)):
+        a: np.ndarray = q[i]
+        ab: np.ndarray = q[(i + 1) % len(q)] - a
+        t: np.ndarray = np.clip(((p - a) @ ab) / (ab @ ab + 1e-9), 0.0, 1.0)
+        dmin = np.minimum(dmin, np.linalg.norm(p - (a + t[:, None] * ab), axis=1))
+    return float(dmin.mean())
+
+
+def _fit_regular_polygon(points: np.ndarray, n: int
+                         ) -> tuple[float, np.ndarray]:
+    """把轮廓拟合成同面积、同中心的正 n 边形，返回归一化偏差与拟合顶点。
+
+    实物轮廓的角被圆滑、被透视拉过之后，顶点数常在真值上下跳一格。用
+    「整条轮廓离正 n 边形有多远」定边数，比只看顶点个数稳。"""
+    poly: np.ndarray = points.reshape(-1, 1, 2).astype(np.int32)
+    area: float = abs(cv2.contourArea(poly))
+    if area <= 0 or n < 3:
+        return 1e9, np.zeros((0, 2), np.float32)
+    moments = cv2.moments(poly)
+    if moments["m00"] > 0:
+        center = np.array([moments["m10"] / moments["m00"],
+                           moments["m01"] / moments["m00"]], float)
+    else:
+        center = np.asarray(points, float).mean(axis=0)
+    radius: float = math.sqrt(2.0 * area / (n * math.sin(2 * math.pi / n)))
+    base_angles: np.ndarray = 2 * math.pi * np.arange(n) / n
+    p: np.ndarray = np.asarray(points, float)
+    best_err, best_verts = 1e9, np.zeros((0, 2), np.float32)
+    for k in range(18):
+        theta: float = k * (2 * math.pi / n) / 18.0
+        verts: np.ndarray = center + radius * np.stack(
+            [np.cos(base_angles + theta), np.sin(base_angles + theta)], axis=1)
+        err: float = _polyline_distance(p, verts)
+        if err < best_err:
+            best_err, best_verts = err, verts
+    return best_err / radius, best_verts.astype(np.float32)
+
+
+def _long_thin_rect(contour: np.ndarray, area: float,
+                    solidity: float) -> Optional[tuple[float, float]]:
+    """细长实物（尺子、长条盒）判成长方形，返回 (长边, 短边)。
+
+    细长条的轮廓两端常被画面裁掉、被圆角削掉，拟合出的顶点会让边长悬殊，
+    按多边形判会被当成「其他」；这类东西直接用最小外接矩形更稳。"""
+    if solidity < 0.90:
+        return None
+    (_, (w, h), _) = cv2.minAreaRect(contour)
+    long_side, short_side = max(w, h), min(w, h)
+    if short_side <= 1 or long_side / short_side < 3.0:
+        return None
+    if area / (w * h + 1e-9) < 0.78:
+        return None
+    return float(long_side), float(short_side)
+
+
+def analyze_shape(points: np.ndarray, scale: Optional[float],
+                  photo: bool = False) -> dict:
     """对一条闭合笔画做识别：返回图形类别、细分特性与尺寸信息。
 
     points: (N,2) 的 (x,y) 有序轮廓点；scale: 每厘米对应的像素数（None 表示
-    未标定比例尺，尺寸以像素为单位输出）。"""
+    未标定比例尺，尺寸以像素为单位输出）；photo=True 表示轮廓来自实物照片，
+    此时放宽顶点判定（实物有圆角、有透视）。"""
     contour: np.ndarray = points.reshape(-1, 1, 2).astype(np.int32)
     area: float = abs(cv2.contourArea(contour))
     peri: float = cv2.arcLength(contour, True)
@@ -939,7 +1032,33 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
         ])
 
     # 4) 多边形：按顶点数细分，n<8 报 n 边形
-    verts: np.ndarray = extract_polygon(hull)
+    #    照片模式下实物有圆角、有透视：先试「细长长方形」，再用较宽的共线
+    #    容差取顶点、并掉圆角挤出的短边，最后用正多边形拟合校正边数
+    if photo:
+        thin = _long_thin_rect(contour, area, solidity)
+        if thin is not None:
+            long_side, short_side = thin
+            return result("长方形", "四边形", [
+                f"长 {fmt_len(long_side, scale)}，宽 {fmt_len(short_side, scale)}",
+                f"长宽比 {long_side / (short_side + 1e-9):.2f}",
+                f"周长 {fmt_len(peri, scale)}",
+                f"面积 {fmt_area(area, scale)}",
+                "说明 细长轮廓按最小外接矩形测量（两端可能被画面裁掉）",
+            ])
+
+    verts: np.ndarray = extract_polygon(
+        hull, max_vertices=8 if photo else 7,
+        angle_tol=150.0 if photo else 162.0)
+    if photo:
+        verts = merge_short_edges(verts)
+        if 5 <= len(verts) <= 8:
+            best_n, best_err = len(verts), _fit_regular_polygon(points, len(verts))[0]
+            for n in (6, 8):
+                if n == len(verts):
+                    continue
+                err, fit_verts = _fit_regular_polygon(points, n)
+                if err < 0.05 and err < best_err * 0.75:
+                    best_n, best_err, verts = n, err, fit_verts
     n_vertices: int = len(verts)
     sides: list[float] = side_lengths(verts)
 
@@ -968,14 +1087,15 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
             f"面积 {fmt_area(area, scale)}",
         ])
 
-    if 5 <= n_vertices <= 7:
+    if 5 <= n_vertices <= (8 if photo else 7):
         if max(sides) / (min(sides) + 1e-9) > 3.5:
             # 边长悬殊到这个程度，基本是几条笔画在交叉点串错了拼出来的假多边形
             return result("其他", "其他", [
                 f"周长 {fmt_len(peri, scale)}",
                 f"面积 {fmt_area(area, scale)}",
             ])
-        name = ["", "", "", "三角形", "四边形", "五边形", "六边形", "七边形"][n_vertices]
+        name = ["", "", "", "三角形", "四边形", "五边形", "六边形", "七边形",
+                "八边形"][n_vertices]
         angles = interior_angles(verts)
         return result(name, "多边形", [
             f"边数 {n_vertices}",
@@ -1027,6 +1147,8 @@ def build_result_canvas(img: np.ndarray, results: list[dict],
     for i, res in enumerate(results):
         color: tuple[int, int, int] = GROUP_COLORS.get(res["group"], (0, 255, 0))
         pts: np.ndarray = res["contour"].reshape(-1, 1, 2)
+        if pts.dtype != np.int32:
+            pts = pts.astype(np.int32)  # 照片模式的轮廓是浮点（做过平滑）
         cv2.polylines(canvas, [pts], True, color, 2)
         x, y, bw, bh = cv2.boundingRect(pts)
         label: str = f"{i + 1}. {res['name']}"
@@ -1305,6 +1427,269 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     return drop_duplicate_loops(result)
 
 
+# ============================ 照片模式：实物前景分割 ============================
+
+def _photo_background_cues(lab: np.ndarray) -> tuple[float, float, float, float]:
+    """用画面边框像素统计背景的亮度/彩度分布，给出强弱两组阈值。
+
+    照片里的桌面、墙面本身有明暗渐变和反光，固定阈值会把亮反光当成物体。
+    画面最外圈几乎一定是背景，用它的分位数定阈值，阈值就能随每张照片的
+    拍摄条件自适应。"""
+    L: np.ndarray = lab[:, :, 0]
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    h, w = L.shape
+    band: int = max(3, int(0.015 * min(h, w)))
+    ring: np.ndarray = np.zeros((h, w), bool)
+    ring[:band, :] = True
+    ring[-band:, :] = True
+    ring[:, :band] = True
+    ring[:, -band:] = True
+    lum_hi: float = max(120.0, float(np.percentile(L[ring], 99.5)) + 8.0)
+    lum_lo: float = max(90.0, float(np.percentile(L[ring], 92.0)) + 8.0)
+    chr_hi: float = max(20.0, float(np.percentile(chroma[ring], 99.0)) + 5.0)
+    chr_lo: float = max(14.0, float(np.percentile(chroma[ring], 95.0)) + 3.0)
+    return lum_hi, lum_lo, chr_hi, chr_lo
+
+
+def _fill_mask_holes(mask: np.ndarray) -> np.ndarray:
+    """填掉掩码内部的洞（物体表面的暗纹、图案会在掩码里挖出大量小洞）。"""
+    flooded: np.ndarray = mask.copy()
+    pad: np.ndarray = np.zeros((mask.shape[0] + 2, mask.shape[1] + 2), np.uint8)
+    cv2.floodFill(flooded, pad, (0, 0), 255)
+    return mask | cv2.bitwise_not(flooded)
+
+
+def _keep_main_part(mask: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    """只保留与 ref 重叠最多的那块连通域。"""
+    num, labels, _, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    best, best_overlap = 0, -1
+    for i in range(1, num):
+        overlap: int = int(((labels == i) & (ref > 0)).sum())
+        if overlap > best_overlap:
+            best, best_overlap = i, overlap
+    if best == 0:
+        return mask
+    return (labels == best).astype(np.uint8) * 255
+
+
+def _photo_foreground(small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """「比背景亮」或「比背景鲜艳」的区域当作物体候选，双阈值滞回提取。
+
+    单阈值会把物体身上淡的半透明部分切掉、把桌面的亮反光收进来；滞回让
+    弱阈值区域只要和强阈值的核心连通就保留，物体能被完整地连成一片。"""
+    lab: np.ndarray = cv2.cvtColor(cv2.medianBlur(small, 5),
+                                   cv2.COLOR_BGR2LAB).astype(np.float32)
+    L: np.ndarray = lab[:, :, 0]
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    lum_hi, lum_lo, chr_hi, chr_lo = _photo_background_cues(lab)
+    strong: np.ndarray = ((L > lum_hi) | (chroma > chr_hi)).astype(np.uint8)
+    weak: np.ndarray = ((L > lum_lo) | (chroma > chr_lo)).astype(np.uint8)
+    num_weak, weak_labels = cv2.connectedComponents(weak, connectivity=8)
+    seeded: np.ndarray = np.zeros(num_weak, bool)
+    seeded[np.unique(weak_labels[strong > 0])] = True
+    seeded[0] = False
+    mask: np.ndarray = np.where(seeded[weak_labels], 255, 0).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    return mask, L
+
+
+def _prune_thin_parts(mask: np.ndarray, max_radius: int = 5) -> np.ndarray:
+    """剪掉细长突起：吊线、引线、笔尖这类东西会把轮廓拉成畸形。"""
+    area: float = float((mask > 0).sum())
+    radius: int = int(min(max_radius, max(3, round(0.012 * math.sqrt(area)))))
+    kernel: np.ndarray = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    opened: np.ndarray = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    if not opened.any():
+        return mask
+    return _keep_main_part(opened, mask)
+
+
+def _refine_with_grabcut(img: np.ndarray, mask: np.ndarray,
+                        erode_px: int = 5, iters: int = 5) -> np.ndarray:
+    """GrabCut 精修：掩码内核作确定前景，画面边框作确定背景。
+
+    阈值掩码只能保证「大致在物体上」，边界会被阴影、反光啃掉几块。让
+    GrabCut 按颜色模型重新分配一次，边界会贴回真实的物体轮廓。"""
+    h, w = mask.shape
+    core: np.ndarray = cv2.erode(
+        (mask > 0).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1,) * 2))
+    if core.sum() < 50:
+        core = (mask > 0).astype(np.uint8)
+    gc: np.ndarray = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
+    gc[core > 0] = cv2.GC_FGD
+    band: int = max(3, int(0.012 * min(h, w)))
+    gc[:band, :] = cv2.GC_BGD
+    gc[-band:, :] = cv2.GC_BGD
+    gc[:, :band] = cv2.GC_BGD
+    gc[:, -band:] = cv2.GC_BGD
+    bg_model = np.zeros((1, 65), np.float64)
+    fg_model = np.zeros((1, 65), np.float64)
+    try:
+        cv2.grabCut(img, gc, None, bg_model, fg_model, iters,
+                    cv2.GC_INIT_WITH_MASK)
+    except cv2.error:
+        return mask
+    refined: np.ndarray = ((gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)
+                           ).astype(np.uint8) * 255
+    num, labels, _, _ = cv2.connectedComponentsWithStats(refined, connectivity=8)
+    best, best_overlap = 0, -1
+    for i in range(1, num):
+        overlap: int = int(((labels == i) & (core > 0)).sum())
+        if overlap > best_overlap:
+            best, best_overlap = i, overlap
+    if best == 0:
+        return mask
+    return (labels == best).astype(np.uint8) * 255
+
+
+def _smooth_contour(contour: np.ndarray, samples: int = 240,
+                    sigma_frac: float = 0.008) -> np.ndarray:
+    """按弧长重采样并做周期性高斯平滑。
+
+    掩码边界是逐像素的，直接拟合多边形会在一堆锯齿上切出多余的顶点；
+    沿弧长平滑能把锯齿抹平，同时保留真实拐角。"""
+    pts: np.ndarray = contour.reshape(-1, 2).astype(np.float32)
+    if len(pts) < 8:
+        return pts
+    closed: np.ndarray = np.vstack([pts, pts[:1]])
+    step: np.ndarray = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    s: np.ndarray = np.concatenate([[0.0], np.cumsum(step)])
+    if s[-1] <= 0:
+        return pts
+    t: np.ndarray = np.linspace(0.0, s[-1], samples, endpoint=False)
+    resampled: np.ndarray = np.stack([
+        np.interp(t, s, closed[:, 0]), np.interp(t, s, closed[:, 1])], axis=1)
+    sigma: float = max(1.0, sigma_frac * samples)
+    radius: int = int(3 * sigma)
+    kernel: np.ndarray = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    kernel /= kernel.sum()
+    out: np.ndarray = np.empty_like(resampled)
+    for d in range(2):
+        padded: np.ndarray = np.concatenate(
+            [resampled[-radius:, d], resampled[:, d], resampled[:radius, d]])
+        out[:, d] = np.convolve(padded, kernel, "same")[radius:-radius]
+    return out.astype(np.float32)
+
+
+def _cut_weak_boundary(mask: np.ndarray, grad: np.ndarray,
+                       ratio: float = 0.30, min_run: float = 0.22,
+                       rounds: int = 3) -> np.ndarray:
+    """把「边界上没有真实边缘」的一段换成一条弦。
+
+    桌面上一块亮反光、一片阴影会和物体连成一片，多出来的那块和物体之间
+    并没有真正的边，只是亮度渐变；识别出的轮廓在那一段的梯度支持很弱。
+    找到最长的一段弱边界，用弦把它切掉，物体轮廓就恢复了。"""
+    h, w = mask.shape
+    for _ in range(rounds):
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            return mask
+        contour = max(contours, key=cv2.contourArea)
+        pts: np.ndarray = _smooth_contour(contour)
+        xs: np.ndarray = np.clip(pts[:, 0].round().astype(int), 0, w - 1)
+        ys: np.ndarray = np.clip(pts[:, 1].round().astype(int), 0, h - 1)
+        support: np.ndarray = grad[ys, xs].astype(np.float64)
+        k: np.ndarray = np.ones(7) / 7.0
+        support = np.convolve(np.concatenate([support[-3:], support, support[:3]]),
+                              k, "same")[3:-3]
+        weak: np.ndarray = support < ratio * float(np.median(support))
+        n: int = len(weak)
+        if weak.sum() < min_run * n:
+            return mask
+        doubled: np.ndarray = np.concatenate([weak, weak])
+        best_len, best_start = 0, 0
+        run_start, run_len = 0, 0
+        for j in range(2 * n):
+            if doubled[j]:
+                if run_len == 0:
+                    run_start = j
+                run_len += 1
+                if run_len > best_len and run_len <= n:
+                    best_len, best_start = run_len, run_start
+            else:
+                run_len = 0
+        if best_len < min_run * n:
+            return mask
+        i0: int = best_start % n
+        i1: int = (best_start + best_len - 1) % n
+        if i1 <= i0:
+            keep: np.ndarray = np.arange(i1 + 1, i0 + 1)
+        else:
+            keep = np.concatenate([np.arange(i1 + 1, n), np.arange(0, i0 + 1)])
+        poly: np.ndarray = pts[keep].reshape(-1, 1, 2).astype(np.int32)
+        if len(poly) < 5:
+            return mask
+        cut: np.ndarray = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(cut, [poly], 255)
+        if (cut > 0).sum() < 0.5 * (mask > 0).sum():
+            return mask
+        mask = _fill_mask_holes(cut)
+    return mask
+
+
+def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
+                      ) -> list[np.ndarray]:
+    """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
+
+    实物照片和手绘笔迹是两类问题：笔迹要细化成骨架再按交叉点拆笔画，而
+    照片里物体是一整块比背景更亮/更鲜艳的区域，直接做前景分割即可。"""
+    cv2.setRNGSeed(0)  # GrabCut 内部用 k-means，固定种子让结果可复现
+    h, w = img.shape[:2]
+    scale: float = min(1.0, 640.0 / max(h, w))
+    small: np.ndarray = (cv2.resize(img, None, fx=scale, fy=scale,
+                                    interpolation=cv2.INTER_AREA)
+                         if scale < 1.0 else img.copy())
+    mask, L = _photo_foreground(small)
+    grad: np.ndarray = cv2.magnitude(
+        cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3),
+        cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    area_img: float = float(mask.size)
+    min_ratio: float = max(0.008, min_area_ratio)
+    shapes: list[np.ndarray] = []
+    for i in range(1, num):
+        if stats[i, cv2.CC_STAT_AREA] < area_img * min_ratio:
+            continue
+        comp: np.ndarray = _fill_mask_holes((labels == i).astype(np.uint8) * 255)
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            continue
+        contour: np.ndarray = max(contours, key=cv2.contourArea)
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if bw * bh > area_img * 0.95:
+            continue  # 几乎铺满画面：整片背景的残留，不是物体
+        edge_band: np.ndarray = np.zeros_like(comp)
+        cv2.polylines(edge_band, [contour], True, 255, 3)
+        if float(grad[edge_band > 0].mean()) < 40.0:
+            continue  # 轮廓上没有真实边缘：只是桌面的明暗分界
+        comp = _prune_thin_parts(comp)
+        erode_px: int = int(np.clip(0.025 * min(bw, bh), 3, 9))
+        comp = _refine_with_grabcut(small, comp, erode_px=erode_px)
+        comp = _cut_weak_boundary(comp, grad)
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            continue
+        smoothed: np.ndarray = _smooth_contour(
+            max(contours, key=cv2.contourArea))
+        if abs(cv2.contourArea(smoothed.reshape(-1, 1, 2).astype(np.int32))) \
+                < area_img * min_ratio:
+            continue
+        shapes.append(smoothed / scale)  # 还原到原图坐标，尺寸才有意义
+    shapes.sort(key=lambda p: -abs(cv2.contourArea(
+        p.reshape(-1, 1, 2).astype(np.int32))))
+    return shapes
+
+
 def print_report(results: list[dict], scale: Optional[float]) -> None:
     print("--- 识别结果 ---")
     if scale:
@@ -1327,7 +1712,8 @@ def print_report(results: list[dict], scale: Optional[float]) -> None:
 
 def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
                   save: bool = False, show: bool = True,
-                  px_per_cm: Optional[float] = None) -> None:
+                  px_per_cm: Optional[float] = None,
+                  mode: str = "auto") -> None:
     # 1. 读取图像
     img = cv2.imread(image_path)
     if img is None:
@@ -1345,9 +1731,16 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
 
     # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
     #    无法归类的图形不参与输出，直接丢弃
-    loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
+    #    auto：先按手绘笔迹处理；一笔闭合笔画都没提到时，按实物照片重试
+    loops: list[np.ndarray] = ([] if mode == "photo"
+                               else find_shape_loops(img, min_area_ratio=min_area_ratio))
     results: list[dict] = [res for res in (analyze_shape(pts, scale) for pts in loops)
                            if res["name"] != "其他"]
+    if mode == "photo" or (mode == "auto" and not loops):
+        photo_loops = find_photo_shapes(img, min_area_ratio=min_area_ratio)
+        results += [res for res in
+                    (analyze_shape(pts, scale, photo=True) for pts in photo_loops)
+                    if res["name"] != "其他"]
 
     # 4. 控制台输出详情
     print_report(results, scale)
@@ -1384,6 +1777,10 @@ if __name__ == "__main__":
     parser.add_argument("--px-per-cm", type=float, default=None,
                         help="每厘米对应的像素数（给定后跳过鼠标点选比例尺）")
     parser.add_argument("--no-show", action="store_true", help="不显示窗口")
+    parser.add_argument("--mode", choices=("auto", "stroke", "photo"),
+                        default="auto",
+                        help="识别模式：stroke 手绘笔迹（默认优先）、"
+                             "photo 实物照片、auto 先笔迹后照片")
     args: argparse.Namespace = parser.parse_args()
     detect_shapes(
         args.image,
@@ -1391,4 +1788,5 @@ if __name__ == "__main__":
         save=args.save,
         show=not args.no_show,
         px_per_cm=args.px_per_cm,
+        mode=args.mode,
     )

@@ -1103,6 +1103,44 @@ def drop_duplicate_loops(loops: list[np.ndarray], iou: float = 0.80
     return kept
 
 
+def split_at_pinches(pts: list[tuple[int, int]], tol: float = 6.5,
+                     min_arc: float = 0.15,
+                     depth: int = 2) -> list[list[tuple[int, int]]]:
+    """在「捏合点」处把一个自相交的环拆成两个环。
+
+    两个图形在一个点上相切时，按方向连续会把两者串成一条 8 字形环：这条环
+    谁都不像，面积还会超过自身凸包而被丢掉。捏合点的特征是环上两处相隔很远
+    （沿轮廓走很长一段）、坐标却几乎重合。"""
+    arr: np.ndarray = np.array([[p[1], p[0]] for p in pts], float)
+    n: int = len(arr)
+    if depth <= 0 or n < 16:
+        return [pts]
+    sep_min: int = max(12, int(n * min_arc))
+    step: int = max(1, n // 600)  # 抽稀找捏合点，避免 O(n^2) 太大了
+    sample: np.ndarray = arr[::step]
+    idx: np.ndarray = np.arange(len(sample)) * step
+    diff: np.ndarray = sample[:, None, :] - sample[None, :, :]
+    dist: np.ndarray = np.linalg.norm(diff, axis=2)
+    gap: np.ndarray = np.abs(idx[:, None] - idx[None, :])
+    gap = np.minimum(gap, n - gap)
+    cand: np.ndarray = np.argwhere((dist < tol) & (gap > sep_min))
+    if len(cand) == 0:
+        return [pts]
+    pair: tuple[int, int] = min(cand, key=lambda ab: dist[ab[0], ab[1]])
+    i, j = int(idx[pair[0]]), int(idx[pair[1]])
+    if i > j:
+        i, j = j, i
+    if j - i < sep_min or n - (j - i) < sep_min:
+        return [pts]
+    first: list[tuple[int, int]] = pts[i:j + 1]
+    second: list[tuple[int, int]] = pts[j:] + pts[:i + 1]
+    out: list[list[tuple[int, int]]] = []
+    for part in (first, second):
+        if len(part) >= 8:
+            out.extend(split_at_pinches(part, tol, min_arc, depth - 1))
+    return out
+
+
 def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
                      ) -> list[np.ndarray]:
     """笔迹二值化 → 细化 → 拆笔画链 → 按方向连续性还原成完整闭合笔画。
@@ -1124,19 +1162,21 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     min_area: float = img_area * min_area_ratio
     result: list[np.ndarray] = []
     for pts in loops:
-        contour = np.array([[p[1], p[0]] for p in pts], np.int32).reshape(-1, 1, 2)
-        area: float = abs(cv2.contourArea(contour))
-        if area < min_area:
-            continue  # 交叉点残留的小环、笔尖回勾等噪声
-        peri: float = cv2.arcLength(contour, True)
-        if peri <= 0:
-            continue
-        hull_area: float = abs(cv2.contourArea(cv2.convexHull(contour)))
-        if area > hull_area * 1.02:
-            continue  # 自相交的乱环（面积超过自身凸包）
-        if 2.0 * area / peri < 8.0:
-            continue  # 过窄的细条、碎片（笔迹缝隙、页边阴影挤出的小环）
-        result.append(contour.reshape(-1, 2))
+        for piece in split_at_pinches(pts):
+            contour = np.array([[p[1], p[0]] for p in piece],
+                               np.int32).reshape(-1, 1, 2)
+            area: float = abs(cv2.contourArea(contour))
+            if area < min_area:
+                continue  # 交叉点残留的小环、笔尖回勾等噪声
+            peri: float = cv2.arcLength(contour, True)
+            if peri <= 0:
+                continue
+            hull_area: float = abs(cv2.contourArea(cv2.convexHull(contour)))
+            if area > hull_area * 1.02:
+                continue  # 自相交的乱环（面积超过自身凸包）
+            if 2.0 * area / peri < 8.0:
+                continue  # 过窄的细条、碎片（笔迹缝隙、页边阴影挤出的小环）
+            result.append(contour.reshape(-1, 2))
     return drop_duplicate_loops(result)
 
 

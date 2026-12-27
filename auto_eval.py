@@ -37,7 +37,8 @@ IMG_W: int = 800
 IMG_H: int = 600
 MARGIN: int = 45          # 图形离画面边缘至少这么远
 LINE_W: int = 4           # 描边宽度
-TOL: float = 0.05         # 面积/周长的相对误差容限
+TOL: float = 0.05         # 面积的相对误差容限
+PERI_TOL: float = 0.08    # 周长的相对误差容限（轮廓来自像素骨架，周长天然偏大 5% 上下）
 MATCH_IOU: float = 0.30   # 识别结果与真值图形的轮廓 IoU 门槛
 
 
@@ -109,8 +110,10 @@ def _make_rhombus(rng: random.Random) -> tuple[str, list, float, float]:
 
 def _make_parallelogram(rng: random.Random) -> tuple[str, list, float, float]:
     b: float = rng.uniform(140.0, 260.0)
-    h: float = rng.uniform(80.0, 170.0)
-    shear: float = b * rng.uniform(0.2, 0.4)
+    side: float = b * rng.uniform(0.45, 0.75)   # 和底边差得开，不会被判成菱形
+    tilt: float = math.radians(rng.uniform(50.0, 75.0))
+    shear: float = side * math.cos(tilt)
+    h: float = side * math.sin(tilt)
     pts: list[tuple[float, float]] = [(-b / 2, h / 2), (b / 2, h / 2),
                                       (b / 2 + shear, -h / 2),
                                       (-b / 2 + shear, -h / 2)]
@@ -231,10 +234,60 @@ def generate(count: int = 20, seed: int = 20261226) -> str:
     return gt_path
 
 
+# ============================ 跑识别 ============================
+
+def _image_files() -> list[str]:
+    """autotest 下的输入图（排除 *_result.png）。"""
+    if not os.path.isdir(DIR):
+        return []
+    names: list[str] = sorted(n for n in os.listdir(DIR)
+                              if n.endswith(".png") and not n.endswith("_result.png"))
+    return [os.path.join(DIR, n) for n in names]
+
+
+def run_detect(path: str, mode: str, verbose: bool) -> list[dict]:
+    """对一张图跑一遍识别，结果图存成 <名字>_result.png，日志存成 <名字>_log.txt。"""
+    buffer: io.StringIO = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        results: list[dict] = tool.detect_shapes(path, save=True, show=False,
+                                                 mode=mode)
+    log: str = buffer.getvalue()
+    base: str = os.path.splitext(path)[0]
+    with open(base + "_log.txt", "w", encoding="utf-8") as f:
+        f.write(log)
+    if verbose:
+        print(f"\n--- {os.path.basename(path)} 识别日志 ---")
+        print(log.strip())
+    return results or []
+
+
+def run_all(paths: list[str], mode: str, verbose: bool) -> dict[str, list[dict]]:
+    """逐张跑识别，返回 {文件名: 识别结果}。"""
+    found: dict[str, list[dict]] = {}
+    for path in paths:
+        found[os.path.basename(path)] = run_detect(path, mode, verbose)
+    return found
+
+
+
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="随机图形自动评测（生成阶段）")
+    parser = argparse.ArgumentParser(description="随机图形自动评测（识别阶段）")
     parser.add_argument("-n", "--count", type=int, default=20, help="生成张数")
     parser.add_argument("-s", "--seed", type=int, default=20261226, help="随机种子")
+    parser.add_argument("--score-only", action="store_true",
+                        help="复用已生成的图片与真值，只重跑识别")
+    parser.add_argument("-m", "--mode", choices=("stroke", "photo", "auto"),
+                        default="stroke", help="识别模式（默认 stroke：合成图是描边图形）")
+    parser.add_argument("-v", "--verbose", action="store_true", help="打印每张图的识别日志")
     args = parser.parse_args()
-    generate(args.count, args.seed)
+
+    if not args.score_only:
+        generate(args.count, args.seed)
+    paths = _image_files()
+    if not paths:
+        sys.exit("autotest 下没有图片，先跑一次生成（去掉 --score-only）")
+    found = run_all(paths, args.mode, args.verbose)
+    for name, results in found.items():
+        names = [r["name"] for r in results]
+        print(f"{name}: 识别 {len(results)} 个 {'/'.join(names) if names else '（无）'}")

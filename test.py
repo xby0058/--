@@ -2162,12 +2162,12 @@ def print_report(results: list[dict], scale: Optional[float]) -> None:
 def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
                   save: bool = False, show: bool = True,
                   px_per_cm: Optional[float] = None,
-                  mode: str = "auto") -> None:
+                  mode: str = "auto") -> list[dict]:
     # 1. 读取图像
     img = cv2.imread(image_path)
     if img is None:
         print(f"错误：无法读取图像文件 '{image_path}'")
-        return
+        return []
     font: ImageFont = get_chinese_font(size=22)
     small_font: ImageFont = get_chinese_font(size=18)
 
@@ -2232,6 +2232,7 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
                 out_path: str = f"{base}_result{ext}"
                 cv2.imwrite(out_path, output_img)
                 print(f"结果已自动保存到: {out_path}")
+    return results
 
 
 if __name__ == "__main__":

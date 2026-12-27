@@ -2002,28 +2002,13 @@ def _dense_edge_shapes(small: np.ndarray, grad: np.ndarray,
     return shapes
 
 
-def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
-                      ) -> list[np.ndarray]:
-    """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
-
-    实物照片和手绘笔迹是两类问题：笔迹要细化成骨架再按交叉点拆笔画，而
-    照片里物体是一整块比背景更亮/更鲜艳的区域，直接做前景分割即可。"""
-    cv2.setRNGSeed(0)  # GrabCut 内部用 k-means，固定种子让结果可复现
-    h, w = img.shape[:2]
-    scale: float = min(1.0, 640.0 / max(h, w))
-    small: np.ndarray = (cv2.resize(img, None, fx=scale, fy=scale,
-                                    interpolation=cv2.INTER_AREA)
-                         if scale < 1.0 else img.copy())
-    mask, lab = _photo_foreground(small)
-    mask = _split_touching_objects(mask, lab)
-    L: np.ndarray = lab[:, :, 0]
-    grad: np.ndarray = cv2.magnitude(
-        cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3),
-        cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3))
+def _mask_component_shapes(small: np.ndarray, mask: np.ndarray, lab: np.ndarray,
+                           grad: np.ndarray, min_ratio: float
+                           ) -> list[np.ndarray]:
+    """把一张前景掩码里的每个连通块逐个细化、量出轮廓（坐标仍按 small 尺寸）。"""
     num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     area_img: float = float(mask.size)
     small_h, small_w = small.shape[:2]
-    min_ratio: float = max(0.008, min_area_ratio)
     shapes: list[np.ndarray] = []
     big_blocks: int = int(sum(1 for i in range(1, num)
                               if stats[i, cv2.CC_STAT_AREA] >= area_img * min_ratio))
@@ -2074,7 +2059,75 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         if abs(cv2.contourArea(smoothed.reshape(-1, 1, 2).astype(np.int32))) \
                 < area_img * min_ratio:
             continue
-        shapes.append(smoothed / scale)  # 还原到原图坐标，尺寸才有意义
+        shapes.append(smoothed)
+    return shapes
+
+
+def _surface_dominates(lab: np.ndarray, shapes: list[np.ndarray]) -> bool:
+    """最大的一块是不是「一整片浅色平面」（背景），而不是物体本身。
+
+    楼梯、墙面、天花板这类浅色平面在照片里又亮又大，前景分割会把整片平面切成
+    一块，贴在平面上的小物体反而被吞在里面。判据：这块占画面 15% 以上，平均彩度
+    还低于背景的彩度阈值——物体多少带点颜色，浅色平面没有。"""
+    if not shapes:
+        return True
+    big: np.ndarray = max(shapes, key=lambda c: abs(cv2.contourArea(
+        c.reshape(-1, 1, 2).astype(np.int32))))
+    region: np.ndarray = np.zeros(lab.shape[:2], np.uint8)
+    cv2.drawContours(region, [big.reshape(-1, 1, 2).astype(np.int32)], -1, 255, -1)
+    sel: np.ndarray = region > 0
+    if float(sel.sum()) < 0.15 * float(sel.size):
+        return False
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    _, _, chr_hi, _ = _photo_background_cues(lab)
+    return float(chroma[sel].mean()) < chr_hi
+
+
+def _saturated_color_mask(lab: np.ndarray) -> np.ndarray:
+    """只留「比背景鲜艳得多」的色块。
+
+    背景是浅色平面（楼梯、墙面、天花板）时，前景掩码会把整片平面收进来，贴在
+    平面上的小物体反而被吞掉。平面的彩度水平取自画面边框，阈值往上提一档，剩
+    下的就是黄底警示贴、彩色标签这类物体。"""
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    _, _, chr_hi, _ = _photo_background_cues(lab)
+    level: float = max(chr_hi * 1.5, chr_hi + 10.0)
+    mask: np.ndarray = (chroma > level).astype(np.uint8) * 255
+    return cv2.morphologyEx(mask, cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+
+
+def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
+                      ) -> list[np.ndarray]:
+    """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
+
+    实物照片和手绘笔迹是两类问题：笔迹要细化成骨架再按交叉点拆笔画，而
+    照片里物体是一整块比背景更亮/更鲜艳的区域，直接做前景分割即可。"""
+    cv2.setRNGSeed(0)  # GrabCut 内部用 k-means，固定种子让结果可复现
+    h, w = img.shape[:2]
+    scale: float = min(1.0, 640.0 / max(h, w))
+    small: np.ndarray = (cv2.resize(img, None, fx=scale, fy=scale,
+                                    interpolation=cv2.INTER_AREA)
+                         if scale < 1.0 else img.copy())
+    mask, lab = _photo_foreground(small)
+    mask = _split_touching_objects(mask, lab)
+    L: np.ndarray = lab[:, :, 0]
+    grad: np.ndarray = cv2.magnitude(
+        cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3),
+        cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3))
+    min_ratio: float = max(0.008, min_area_ratio)
+    shapes: list[np.ndarray] = _mask_component_shapes(small, mask, lab, grad,
+                                                      min_ratio)
+    if _surface_dominates(lab, shapes):
+        # 整片浅色背景被当成一个物体切出来、贴在它上面的东西反而没了时，改用
+        # 「比背景鲜艳得多」的色块再找一遍（浅色台阶上的黄色警示贴）
+        extra: list[np.ndarray] = _mask_component_shapes(
+            small, _saturated_color_mask(lab), lab, grad, min_ratio)
+        if extra:
+            shapes = drop_duplicate_loops(shapes + extra, iou=0.6)
+    shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
     if not shapes:
         # 亮度和彩度都分不开（白面板贴白墙、透明玻璃球）时，改用边缘围出的区域
         shapes = [c / scale for c in _edge_closed_shapes(small, grad, min_ratio)]

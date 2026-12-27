@@ -74,6 +74,15 @@ PANEL_W: int = 260          # 右侧按钮面板宽度
 TARGET_H: int = 700         # 统一缩放到这个高度，避免大图撑爆屏幕
 
 
+def _try_set_mouse_callback(win: str, on_mouse) -> bool:
+    """注册鼠标回调，成功返回 True；窗口尚未实体化等失败场景返回 False。"""
+    try:
+        cv2.setMouseCallback(win, on_mouse)
+        return True
+    except cv2.error:
+        return False
+
+
 def _build_image_canvas(img: np.ndarray, results: list[dict],
                         font, small_font) -> np.ndarray:
     """画一张简化版标注图：只画轮廓 + 名称，不带右侧参数面板。"""
@@ -171,19 +180,22 @@ def show_and_score(image_path: str, results: list[dict], font, small_font,
     # 左右拼：图 + 面板
     view: np.ndarray = np.hstack([canvas, panel])
 
-    win: str = "手动打分"
+    # 窗口名必须用 ASCII：OpenCV Qt 后端的 setMouseCallback 按 Latin-1 匹配窗口名
+    # （window_QT.cpp 的 QLatin1String），而窗口登记用的是 QString::fromUtf8，
+    # 中文名（多字节 UTF-8）永远匹配不上，注册必然报 NULL window handler；
+    # GTK/Win32 后端按原始字节 strcmp，ASCII 名在所有平台都稳。显示标题另设。
+    win: str = "manual_score"
     try:
         cv2.namedWindow(win, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
         cv2.resizeWindow(win, view.shape[1], view.shape[0])
-        # 先 imshow + 多跑几帧事件循环让窗口「实体化」：
-        # OpenCV 在 Wayland/Gnome 下，Qt 后端需要多次 waitKey 才会把窗口 handler
-        # 建好，紧接着 setMouseCallback 否则会报 NULL window handler。
         cv2.imshow(win, view)
-        for _ in range(10):
-            cv2.waitKey(30)
     except cv2.error:
         print("  （无法创建窗口）")
         return -1.0
+    try:
+        cv2.setWindowTitle(win, "手动打分")   # 窗口标题保留中文（仅显示用）
+    except cv2.error:
+        pass
 
     picked: dict = {"score": None}
 
@@ -197,11 +209,17 @@ def show_and_score(image_path: str, results: list[dict], font, small_font,
                 picked["score"] = score
                 break
 
-    # 窗口已实体化，现在注册鼠标回调才安全
-    try:
-        cv2.setMouseCallback(win, on_mouse)
-    except cv2.error:
-        print("  （警告：鼠标回调注册失败，仍可用键盘快捷键打分）")
+    # 注册鼠标回调。各平台后端行为不同：
+    #   Windows（Win32 后端）/ X11（GTK、Qt-xcb 后端）：namedWindow 在调用线程
+    #   里同步创建窗口并登记，返回即可注册；
+    #   Wayland（Qt 后端）：窗口实体化被推迟到事件循环（waitKey）里，立刻
+    #   注册会报 NULL window handler，需要先跑几帧 waitKey 再重试。
+    # 直接注册失败时预热重试，仍失败则降级为纯键盘打分。
+    if not _try_set_mouse_callback(win, on_mouse):
+        for _ in range(10):
+            cv2.waitKey(30)
+        if not _try_set_mouse_callback(win, on_mouse):
+            print("  （警告：鼠标回调注册失败，仍可用键盘快捷键打分）")
 
     while True:
         cv2.imshow(win, view)

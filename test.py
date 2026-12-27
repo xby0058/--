@@ -2068,7 +2068,9 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
     # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
     #    无法归类的图形不参与输出，直接丢弃
     #    手绘笔迹和实物照片是两类问题：笔迹细、要拆笔画；照片里物体是一大块
-    #    色块。auto 用「照片模式能不能找到占画面 6% 以上的物体」来区分
+    #    色块。auto 用「照片模式能不能找到占画面 6% 以上的物体」来区分；照片里
+    #    一堆小物件（贴纸墙、货架）单个都不到 6%，但笔迹那边一个都拆不出来，
+    #    这种情况也归照片
     h, w = img.shape[:2]
     img_area: float = float(h * w)
     stroke_results: list[dict] = []
@@ -2087,7 +2089,8 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
         photo_is_photo = any(
             abs(cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)))
             > img_area * 0.06 for pts in photo_loops)
-    if mode == "photo" or (mode == "auto" and photo_is_photo):
+    if mode == "photo" or (mode == "auto"
+                           and (photo_is_photo or not stroke_results)):
         results = photo_results
     else:
         results = stroke_results

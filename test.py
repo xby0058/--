@@ -581,8 +581,8 @@ def detect_sector(contour: np.ndarray) -> Optional[dict]:
     return dict(center=pts[tip].tolist(), radius=radius, angle=angles[tip_pos])
 
 
-def classify_circle_or_ellipse(contour: np.ndarray, area: float, peri: float,
-                               angles: Optional[np.ndarray] = None) -> str:
+def classify_circle_or_ellipse(contour: np.ndarray, area: float,
+                               peri: float) -> str:
     """通过圆度 + 填充率 + 长短轴比综合判断圆形/椭圆。"""
     circularity: float = 4 * np.pi * area / (peri * peri) if peri > 0 else 0
     rect: tuple = cv2.minAreaRect(contour)

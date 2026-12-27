@@ -641,8 +641,8 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
         return dict(name=name, group=group, lines=lines, contour=points)
 
     # 1) 圆 / 椭圆
-    if solidity > 0.92 and circularity > 0.80:
-        name: str = classify_circle_or_ellipse(contour, area, peri)
+    if solidity > 0.92 and circularity > 0.72:
+        name: str = classify_round_shape(contour, area)
         if name == "圆形":
             moments = cv2.moments(contour)
             if moments["m00"] > 0:
@@ -730,6 +730,13 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
         ])
 
     if 5 <= n_vertices <= 7:
+        if max(sides) / (min(sides) + 1e-9) > 2.0:
+            # 五边形以上的图形都是按正多边形画的，长短边悬殊说明这条环是
+            # 几个图形在交叉点串错了，拼出来的假多边形
+            return result("其他", "其他", [
+                f"周长 {fmt_len(peri, scale)}",
+                f"面积 {fmt_area(area, scale)}",
+            ])
         name = ["", "", "", "三角形", "四边形", "五边形", "六边形", "七边形"][n_vertices]
         angles = interior_angles(verts)
         return result(name, "多边形", [

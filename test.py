@@ -1093,15 +1093,20 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
             if photo:
                 # 实物轮廓的角被圆滑、被阴影啃过之后边长会很不均，改用正多边形
                 # 拟合再判一次（正六边形、正八边形这类物体的边长本来就相等）
+                fits = [(n,) + _fit_regular_polygon(points, n) for n in range(5, 9)]
+                fits = [f for f in fits if f[1] < 0.08]
                 best_n, best_err, best_verts = 0, 0.08, None
-                for n in range(5, 9):
-                    err, fit_verts = _fit_regular_polygon(points, n)
-                    if err < best_err:
-                        best_n, best_err, best_verts = n, err, fit_verts
+                if fits:
+                    lowest = min(f[1] for f in fits)
+                    # 圆角和阴影只会吃掉顶点、不会凭空造出顶点，误差接近时取边数
+                    # 多的那一档（八边形盒子的一个角被阴影啃掉后只拟合出七个）
+                    for n, err, fit_verts in fits:
+                        if err <= lowest * 1.08 and n > best_n:
+                            best_n, best_err, best_verts = n, err, fit_verts
                 if best_n:
                     sides = side_lengths(best_verts)
                     angles = interior_angles(best_verts)
-                    return result(["", "", "", "", "五边形", "六边形", "七边形",
+                    return result(["", "", "", "", "", "五边形", "六边形", "七边形",
                                    "八边形"][best_n], "多边形", [
                         f"边数 {best_n}",
                         f"边长 {fmt_len_list(sides, scale)}（按正多边形拟合）",

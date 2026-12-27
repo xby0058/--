@@ -978,7 +978,11 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
 
     # 1) 圆 / 椭圆
     if solidity > 0.92 and circularity > 0.72:
-        name: str = classify_round_shape(contour, area)
+        # 用平滑后的浮点轮廓而不是取整后的轮廓：小物体（圆径只有几十像素）上
+        # 取整会把圆弧压成一段段同 x/同 y 的台阶，拱度算出来是 0，圆形被判成
+        # 多边形。面积、周长仍用取整轮廓，数值更接近像素统计
+        name: str = classify_round_shape(
+            points.reshape(-1, 1, 2).astype(np.float32), area)
         if name == "圆形":
             moments = cv2.moments(contour)
             if moments["m00"] > 0:

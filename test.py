@@ -588,24 +588,83 @@ def detect_sector(contour: np.ndarray) -> Optional[dict]:
     return dict(center=pts[tip].tolist(), radius=radius, angle=angles[tip_pos])
 
 
-def classify_circle_or_ellipse(contour: np.ndarray, area: float,
-                               peri: float) -> str:
-    """通过圆度 + 填充率 + 长短轴比综合判断圆形/椭圆。"""
-    circularity: float = 4 * np.pi * area / (peri * peri) if peri > 0 else 0
-    rect: tuple = cv2.minAreaRect(contour)
+def _min_window_bend(pts: np.ndarray, frac: float = 0.10,
+                     samples: int = 72) -> float:
+    """轮廓上等长滑动窗口的最小拱度。圆/椭圆处处弯曲，而多边形必有笔直一段，
+    扇形有两条笔直半径，所以「最小拱度」能把圆形类和直边图形分开。"""
+    n: int = len(pts)
+    span: int = max(8, int(round(n * frac)))
+    if n < 3 * span:
+        return 1.0
+    best: float = 1e9
+    for start in range(0, n, max(1, n // samples)):
+        end: int = (start + span) % n
+        seg: np.ndarray = (np.vstack([pts[start:], pts[:end]])
+                           if start + span > n else pts[start:start + span + 1])
+        a, b = pts[start], pts[end]
+        chord: float = float(np.linalg.norm(b - a))
+        if chord < 1e-6:
+            continue
+        ab: np.ndarray = b - a
+        proj: np.ndarray = np.clip(((seg - a) @ ab) / (chord * chord), 0.0, 1.0)
+        closest: np.ndarray = a + proj[:, None] * ab
+        best = min(best,
+                   float(np.linalg.norm(seg - closest, axis=1).max()) / chord)
+    return best
+
+
+def _circle_fit_error(pts: np.ndarray) -> float:
+    """最小二乘圆拟合的平均径向误差（占半径的比例）。"""
+    x, y = pts[:, 0], pts[:, 1]
+    mat: np.ndarray = np.stack([2 * x, 2 * y, np.ones(len(pts))], axis=1)
+    sol, *_ = np.linalg.lstsq(mat, x * x + y * y, rcond=None)
+    cx, cy = float(sol[0]), float(sol[1])
+    r: float = math.sqrt(max(float(sol[2]) + cx * cx + cy * cy, 1e-9))
+    return float(np.abs(np.hypot(x - cx, y - cy) - r).mean() / r)
+
+
+def _ellipse_fit_error(contour: np.ndarray) -> float:
+    """椭圆拟合的平均径向误差：把轮廓点变换到拟合椭圆自身坐标系后衡量。
+
+    fitEllipse 返回的长短轴与角度的对应关系在坐标系上容易搞反，两种配对
+    都算一遍取最小误差。"""
+    if len(contour) < 5:
+        return 1.0
+    (cx, cy), (w, h), ang = cv2.fitEllipse(contour)
+    pts: np.ndarray = contour.reshape(-1, 2).astype(np.float64)
+    best: float = 1e9
+    for a_len, b_len in ((w, h), (h, w)):
+        a: float = max(a_len / 2.0, 1e-6)
+        b: float = max(b_len / 2.0, 1e-6)
+        th: float = math.radians(ang)
+        ct, st = math.cos(th), math.sin(th)
+        dx, dy = pts[:, 0] - cx, pts[:, 1] - cy
+        u: np.ndarray = dx * ct + dy * st
+        v: np.ndarray = -dx * st + dy * ct
+        rad: np.ndarray = np.sqrt((u / a) ** 2 + (v / b) ** 2)
+        best = min(best, float(np.abs(rad - 1.0).mean()))
+    return best
+
+
+def classify_round_shape(contour: np.ndarray, area: float) -> str:
+    """判断闭合轮廓是否为圆形/椭圆：要求处处弯曲（没有笔直段）且拟合误差小。
+
+    比「圆度 + 填充率」阈值稳健：手绘圆有个把凹口时圆度会掉到 0.84，用拟合
+    残差仍然能认出来。"""
+    pts: np.ndarray = contour.reshape(-1, 2).astype(np.float64)
+    if len(pts) < 24:
+        return "其他"
+    bend: float = _min_window_bend(pts)
+    if bend < 0.02:
+        return "其他"  # 存在笔直段 → 多边形或扇形
+    rect = cv2.minAreaRect(contour)
     w, h = rect[1]
-    if w == 0 or h == 0:
+    if w <= 0 or h <= 0:
         return "其他"
     aspect: float = max(w, h) / (min(w, h) + 1e-9)
-    fill_ratio: float = area / (w * h + 1e-9)
-    _, r_outer = cv2.minEnclosingCircle(contour)
-    r_inner: float = min(w, h) / 2.0
-    concentric_ratio: float = r_outer / (r_inner + 1e-9)
-    is_circle: bool = (circularity > 0.85 and fill_ratio > 0.75
-                       and concentric_ratio < 1.15 and aspect < 1.3)
-    if is_circle:
+    if aspect < 1.20 and bend > 0.03 and _circle_fit_error(pts) < 0.055:
         return "圆形"
-    if aspect > 1.3 and circularity > 0.6:
+    if 1.15 < aspect < 3.0 and _ellipse_fit_error(contour) < 0.07:
         return "椭圆"
     return "其他"
 

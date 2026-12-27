@@ -80,18 +80,6 @@ def put_chinese_text(img, text, position, font, color=(0, 0, 255), bg_color=None
 
 # ============================ 预处理工具 ============================
 
-def auto_canny(image, sigma=0.33):
-    """基于图像中值的自适应 Canny 阈值，避免硬编码上下限。"""
-    v = np.median(image)
-    if v < 1:
-        v = 50  # 全黑图兜底
-    lower = int(max(0, (1.0 - sigma) * v))
-    upper = int(min(255, (1.0 + sigma) * v))
-    if upper - lower < 30:
-        upper: int = min(255, lower + 50)
-    return cv2.Canny(image, lower, upper)
-
-
 def merge_close_vertices(approx: np.ndarray, threshold: float = 5.0) -> np.ndarray:
     """合并多边形拟合中距离过近的重复顶点。"""
     if len(approx) <= 1:
@@ -106,6 +94,307 @@ def merge_close_vertices(approx: np.ndarray, threshold: float = 5.0) -> np.ndarr
     if len(merged) > 2 and np.linalg.norm(merged[0] - merged[-1]) < threshold:
         merged.pop()
     return np.array(merged, dtype=np.int32).reshape(-1, 1, 2)
+
+
+def binarize_strokes(img: np.ndarray, scale_area: float) -> np.ndarray:
+    """提取笔迹二值图（255=笔画）。Otsu 失败时退回自适应阈值。"""
+    gray: np.ndarray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, binary = cv2.threshold(gray, 0, 255,
+                              cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    ink_ratio: float = float((binary > 0).mean())
+    # Otsu 在极端背景（全黑/大片阴影）下会失效，退回局部自适应阈值
+    if ink_ratio < 0.002 or ink_ratio > 0.30:
+        block: int = max(15, (int(min(gray.shape)) // 20) * 2 + 1)
+        binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                       cv2.THRESH_BINARY_INV, block, 8)
+    # 去掉纸面噪点（小连通域）
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    min_noise: float = scale_area * 5e-5
+    clean: np.ndarray = np.zeros_like(binary)
+    for i in range(1, num):
+        if stats[i, cv2.CC_STAT_AREA] >= min_noise:
+            clean[labels == i] = 255
+    return clean
+
+
+def skeletonize(binary: np.ndarray) -> np.ndarray:
+    """笔迹细化为单像素骨架，便于把交叉图形拆成独立笔画。"""
+    if not hasattr(cv2, "ximgproc"):
+        raise RuntimeError(
+            "本脚本依赖 opencv-contrib 的细化算法，请安装：\n"
+            "    pip install opencv-contrib-python")
+    return cv2.ximgproc.thinning(binary)
+
+
+# ============================ 骨架图：把交叉线条拆成笔画链 ============================
+
+# 8 邻域，顺时针（从正上方开始），用于交叉数计算
+RING8: tuple[tuple[int, int], ...] = (
+    (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1))
+
+
+def _neighbors(p: tuple[int, int], mask: np.ndarray) -> list[tuple[int, int]]:
+    """返回 (y, x) 的 8 邻域中属于 mask 的像素。"""
+    y, x = p
+    h, w = mask.shape
+    out: list[tuple[int, int]] = []
+    for dy, dx in RING8:
+        ny, nx = y + dy, x + dx
+        if 0 <= ny < h and 0 <= nx < w and mask[ny, nx]:
+            out.append((ny, nx))
+    return out
+
+
+def crossing_number(skel: np.ndarray) -> np.ndarray:
+    """Rutovitz 交叉数：1=端点，2=普通点，>=3=交叉点。
+    比直接数邻域个数稳定，不受 8 连通对角冗余影响。"""
+    h, w = skel.shape
+    src: np.ndarray = skel.astype(np.int32)
+    pad: np.ndarray = np.pad(src, 1)
+    acc: np.ndarray = np.zeros((h, w), np.int32)
+    for i in range(8):
+        dy0, dx0 = RING8[i]
+        dy1, dx1 = RING8[(i + 1) % 8]
+        a = pad[1 + dy0:h + 1 + dy0, 1 + dx0:w + 1 + dx0]
+        b = pad[1 + dy1:h + 1 + dy1, 1 + dx1:w + 1 + dx1]
+        acc += np.abs(a - b)
+    return (acc // 2) * src
+
+
+def _walk_chain(start: tuple[int, int], mask: np.ndarray,
+                used: set[tuple[int, int]]) -> list[tuple[int, int]]:
+    """沿 mask 从 start 走一条链，尽量保持前进方向（避免在交叉残留处掉头）。"""
+    path: list[tuple[int, int]] = [start]
+    used.add(start)
+    prev: Optional[tuple[int, int]] = None
+    cur: tuple[int, int] = start
+    while True:
+        cand: list[tuple[int, int]] = [q for q in _neighbors(cur, mask) if q not in used]
+        if not cand:
+            break
+        if len(cand) == 1:
+            nxt: tuple[int, int] = cand[0]
+        else:
+            if prev is None:
+                d = np.array([cur[0] - start[0], cur[1] - start[1]], float)
+                if np.linalg.norm(d) < 1e-6:
+                    d = np.array([0.0, 1.0])
+            else:
+                d = np.array([cur[0] - prev[0], cur[1] - prev[1]], float)
+            d /= np.linalg.norm(d) + 1e-9
+            scores: list[tuple[float, tuple[int, int]]] = []
+            for q in cand:
+                v = np.array([q[0] - cur[0], q[1] - cur[1]], float)
+                v /= np.linalg.norm(v) + 1e-9
+                scores.append((float(np.dot(d, v)), q))
+            nxt = max(scores)[1]
+        prev, cur = cur, nxt
+        used.add(cur)
+        path.append(cur)
+    return path
+
+
+def build_stroke_graph(skel: np.ndarray) -> tuple[list[dict], list[dict]]:
+    """把骨架拆成「交叉点节点 + 笔画链」。
+
+    交叉点用膨胀合并成一簇（避免一个 X 拆成多个节点），链是节点之间的
+    单像素折线。这样重叠图形的公共穿越点就被显式建模出来了。"""
+    skel_bool: np.ndarray = skel > 0
+    xnum: np.ndarray = crossing_number(skel_bool)
+    junction: np.ndarray = (xnum >= 3) & skel_bool
+    # 平缓交叉处的交叉点会分散成相距几个像素的一簇，用圆形膨胀把同一处
+    # 交叉合并成一个节点，否则交叉点两侧会被误判成两个岔口
+    zone_kernel: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    dilated: np.ndarray = cv2.dilate(junction.astype(np.uint8), zone_kernel)
+    node_mask: np.ndarray = (dilated > 0) & skel_bool
+
+    num_nodes, node_labels = cv2.connectedComponents(
+        node_mask.astype(np.uint8), connectivity=8)
+    nodes: list[dict] = []
+    for i in range(1, num_nodes):
+        ys, xs = np.nonzero(node_labels == i)
+        nodes.append(dict(px=list(zip(ys.tolist(), xs.tolist())),
+                          center=(float(xs.mean()), float(ys.mean()))))
+
+    chain_mask: np.ndarray = skel_bool & ~node_mask
+    num_chains, chain_labels = cv2.connectedComponents(
+        chain_mask.astype(np.uint8), connectivity=8)
+    chains: list[dict] = []
+    for i in range(1, num_chains):
+        ys, xs = np.nonzero(chain_labels == i)
+        pix: list[tuple[int, int]] = list(zip(ys.tolist(), xs.tolist()))
+        if len(pix) < 4:
+            continue
+        used: set[tuple[int, int]] = set()
+        ends: list[tuple[int, int]] = [
+            p for p in pix if len(_neighbors(p, chain_mask)) <= 1]
+        for start in (ends if ends else [pix[0]]):
+            if start in used:
+                continue
+            path: list[tuple[int, int]] = _walk_chain(start, chain_mask, used)
+            if len(path) < 4:
+                continue
+            closed: bool = path[0] in _neighbors(path[-1], chain_mask)
+            chains.append(dict(poly=path, closed=closed))
+    return nodes, chains
+
+
+def attach_chain_ends(chains: list[dict], nodes: list[dict],
+                      radius: float = 8.0) -> None:
+    """把每条链的两个端点登记到最近的交叉点节点（超出半径视为自由端）。"""
+    for ch in chains:
+        ends: list[tuple[Optional[int], float]] = []
+        for e in (ch["poly"][0], ch["poly"][-1]):
+            best, best_d = None, 1e9
+            for ni, nd in enumerate(nodes):
+                d: float = float(np.hypot(nd["center"][0] - e[1],
+                                          nd["center"][1] - e[0]))
+                if d < best_d:
+                    best, best_d = ni, d
+            ends.append((best if best_d <= radius else None, best_d))
+        ch["ends"] = ends
+
+
+def _tangent_away(poly: list[tuple[int, int]], end: int, k: int = 14) -> np.ndarray:
+    """链端点处「离开节点」的单位切向量。"""
+    seg = poly[:min(k, len(poly))] if end == 0 else poly[::-1][:min(k, len(poly))]
+    p0 = np.array([seg[0][1], seg[0][0]], float)
+    p1 = np.array([seg[-1][1], seg[-1][0]], float)
+    v = p1 - p0
+    n = float(np.linalg.norm(v))
+    return v / n if n > 1e-9 else np.array([1.0, 0.0])
+
+
+def drop_duplicate_chains(chains: list[dict], tol: float = 6.5,
+                          cover: float = 0.85) -> list[dict]:
+    """去掉几乎重合的重复链（手绘回头重描会留下近乎平行的双线）。"""
+    order: list[int] = sorted(range(len(chains)),
+                              key=lambda i: -len(chains[i]["poly"]))
+    kept: list[int] = []
+    for i in order:
+        a = np.array([[p[1], p[0]] for p in chains[i]["poly"]], float)
+        duplicated: bool = False
+        for j in kept:
+            b = np.array([[p[1], p[0]] for p in chains[j]["poly"]], float)
+            if abs(len(a) - len(b)) > 0.4 * max(len(a), len(b)):
+                continue
+            dist: np.ndarray = np.linalg.norm(
+                a[:, None, :] - b[None, :, :], axis=2).min(axis=1)
+            if float((dist < tol).mean()) > cover:
+                duplicated = True
+                break
+        if not duplicated:
+            kept.append(i)
+    return [chains[i] for i in kept]
+
+
+def pair_chain_ends(nodes: list[dict], chains: list[dict],
+                    gap_radius: float = 40.0, gap_cost: float = 0.30) -> dict:
+    """在每个交叉点上按「方向连续」两两配对链端点，再把靠得很近的自由端
+    （笔迹断裂处）跨间隙接上，从而得到完整笔画的走向。"""
+    pairing: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def match(items: list[tuple[int, int, np.ndarray]]):
+        """返回最小总代价的两两匹配（允许舍掉一个端点）。"""
+        if len(items) < 2:
+            return [], 0.0
+        best_pairs, best_cost = [], 1e18
+        first = items[0]
+        for j in range(1, len(items)):
+            cost = 1.0 + float(np.dot(first[2], items[j][2]))
+            rest = [x for t, x in enumerate(items) if t not in (0, j)]
+            sub_pairs, sub_cost = match(rest)
+            if cost + sub_cost < best_cost:
+                best_cost = cost + sub_cost
+                best_pairs = [(first, items[j])] + sub_pairs
+        if len(items) % 2 == 1:
+            for t in range(1, len(items)):
+                rest = [x for t2, x in enumerate(items) if t2 != t]
+                sub_pairs, sub_cost = match(rest)
+                if sub_cost < best_cost:
+                    best_cost, best_pairs = sub_cost, sub_pairs
+        return best_pairs, best_cost
+
+    for ni in range(len(nodes)):
+        incident: list[tuple[int, int, np.ndarray]] = []
+        for ci, ch in enumerate(chains):
+            if ch["closed"]:
+                continue
+            for k in (0, 1):
+                if ch["ends"][k][0] == ni:
+                    incident.append((ci, k, _tangent_away(ch["poly"], k)))
+        for a, b in match(incident)[0]:
+            pairing[(a[0], a[1])] = (b[0], b[1])
+            pairing[(b[0], b[1])] = (a[0], a[1])
+
+    # 自由端跨间隙连接（手绘断笔、笔尖轻触断开的情况）
+    free: list[tuple[int, int]] = []
+    for ci, ch in enumerate(chains):
+        if ch["closed"]:
+            continue
+        for k in (0, 1):
+            if (ci, k) not in pairing:
+                free.append((ci, k))
+    gap_candidates: list[tuple[float, tuple[int, int], tuple[int, int]]] = []
+    for i in range(len(free)):
+        for j in range(i + 1, len(free)):
+            ci, ki = free[i]
+            cj, kj = free[j]
+            if ci == cj:
+                continue
+            pi = chains[ci]["poly"][0] if ki == 0 else chains[ci]["poly"][-1]
+            pj = chains[cj]["poly"][0] if kj == 0 else chains[cj]["poly"][-1]
+            dist: float = float(np.hypot(pi[1] - pj[1], pi[0] - pj[0]))
+            if dist > gap_radius:
+                continue
+            ui = _tangent_away(chains[ci]["poly"], ki)
+            uj = _tangent_away(chains[cj]["poly"], kj)
+            turn: float = 1.0 + float(np.dot(ui, uj))
+            if turn > gap_cost:
+                continue
+            gap_candidates.append((turn + dist / gap_radius * 0.3,
+                                   (ci, ki), (cj, kj)))
+    for _, a, b in sorted(gap_candidates):
+        if a in pairing or b in pairing:
+            continue
+        pairing[a] = b
+        pairing[b] = a
+    return pairing
+
+
+def trace_strokes(chains: list[dict], pairing: dict) -> list[list[tuple[int, int]]]:
+    """按配对关系把链串成完整笔画；闭合且面积不太小的就是图形轮廓。"""
+    used: set[int] = set()
+    loops: list[list[tuple[int, int]]] = []
+    # 自身就是闭环的链（独立且不与任何图形相交）
+    for ci, ch in enumerate(chains):
+        if ch["closed"] and len(ch["poly"]) >= 8:
+            loops.append(list(ch["poly"]))
+            used.add(ci)
+    for ci, ch in enumerate(chains):
+        if ci in used:
+            continue
+        for start_end in (0, 1):
+            if ci in used:
+                break
+            pts: list[tuple[int, int]] = []
+            walked: list[int] = []
+            cur, end = ci, start_end
+            while True:
+                walked.append(cur)
+                poly = chains[cur]["poly"] if end == 0 else chains[cur]["poly"][::-1]
+                pts.extend(poly if not pts else poly[1:])
+                nxt = pairing.get((cur, 1 - end))
+                if nxt is None or nxt[0] in walked:
+                    break
+                cur, end = nxt
+                if cur == ci:
+                    break
+            used.update(walked)
+            if len(pts) >= 8:
+                loops.append(pts)
+    return loops
 
 
 # ============================ 几何计算工具 ============================
@@ -202,47 +491,61 @@ def classify_quadrilateral(approx: np.ndarray) -> str:
     return "四边形"
 
 
-def detect_sector(contour: np.ndarray, peri: float) -> str:
-    """扇形检测：找一个尖角（圆心）+ 两条等长半径 + 弧上点共圆。
-    圆心角需在 30°~300° 之间。返回 '扇形' 或 None。"""
+def find_corners(pts: np.ndarray, k: int = 8, threshold: float = 35.0,
+                 min_sep: int = 12) -> list[int]:
+    """在闭合轮廓上找尖角（转角突变的点），返回按顺序排列的下标。"""
+    n: int = len(pts)
+    if n < 4 * k:
+        return []
+    back: np.ndarray = pts - np.roll(pts, k, axis=0)
+    fwd: np.ndarray = np.roll(pts, -k, axis=0) - pts
+    denom: np.ndarray = (np.linalg.norm(back, axis=1)
+                         * np.linalg.norm(fwd, axis=1) + 1e-9)
+    cos: np.ndarray = np.clip((back * fwd).sum(axis=1) / denom, -1.0, 1.0)
+    turn: np.ndarray = np.degrees(np.arccos(cos))
+    corners: list[int] = []
+    for i in np.argsort(-turn):
+        if turn[i] < threshold:
+            break
+        if all(min(abs(int(i) - j), n - abs(int(i) - j)) >= min_sep for j in corners):
+            corners.append(int(i))
+    return sorted(corners)
+
+
+def segment_bend(pts: np.ndarray, s: int, e: int) -> float:
+    """轮廓上 s→e 段的拱度：该段到首尾弦的最大距离 / 弦长。"""
+    n: int = len(pts)
+    seg: np.ndarray = pts[s:e + 1] if e > s else np.vstack([pts[s:], pts[:e + 1]])
+    a, b = pts[s % n], pts[e % n]
+    chord: float = float(np.linalg.norm(b - a))
+    if chord < 1e-6 or len(seg) < 2:
+        return 0.0
+    ab: np.ndarray = b - a
+    proj: np.ndarray = np.clip(((seg - a) @ ab) / (chord * chord), 0.0, 1.0)
+    closest: np.ndarray = a + proj[:, None] * ab
+    return float(np.linalg.norm(seg - closest, axis=1).max()) / chord
+
+
+def detect_sector(contour: np.ndarray, peri: float) -> Optional[str]:
+    """扇形检测：边界由「一条笔直边 + 一段弧」或「两条笔直半径 + 一段弧」构成。
+
+    手绘弧线既不圆也不规则，所以不用「共圆」判据，而是先用转角找尖角，
+    再逐段衡量拱度：除了要么笔直要么拱起之外，不应出现更多棱边。"""
     if peri <= 0:
         return None
-    approx: np.ndarray = cv2.approxPolyDP(contour, 0.006 * peri, True)
-    approx = merge_close_vertices(approx, threshold=max(5.0, peri * 0.005))
-    n: int = len(approx)
-    # n>=5: 圆心 + 至少3个弧上点，避免三角形/四边形被误判为扇形
-    if n < 5 or n > 16:
+    pts: np.ndarray = contour.reshape(-1, 2).astype(np.float32)
+    if len(pts) < 32:
         return None
-    pts: np.ndarray = approx.reshape(n, 2).astype(np.float32)
-
-    for i in range(n):
-        center: tuple[int, int] = pts[i]
-        # 两条相邻半径边
-        next_p: tuple[int, int] = pts[(i + 1) % n]
-        prev_p: tuple[int, int] = pts[(i - 1) % n]
-        r1: float = np.linalg.norm(next_p - center)
-        r2: float = np.linalg.norm(prev_p - center)
-        if r1 < 1 or r2 < 1:
-            continue
-        r: float = (r1 + r2) / 2.0
-        # 半径近似等长
-        if not (0.85 < r1 / r2 < 1.15):
-            continue
-        # 圆心角
-        angle: float = angle_between(next_p - center, prev_p - center)
-        if not (30 < angle < 300):
-            continue
-        # 其余顶点应在弧上（到 center 距离接近 r）
-        arc_ok: bool = True
-        for j in range(n):
-            if j == i:
-                continue
-            d: float = np.linalg.norm(pts[j] - center)
-            if not (0.90 * r < d < 1.10 * r):
-                arc_ok = False
-                break
-        if arc_ok:
-            return "扇形"
+    corners: list[int] = find_corners(pts)
+    if len(corners) not in (2, 3):
+        return None
+    m: int = len(corners)
+    bends: list[float] = [segment_bend(pts, corners[i], corners[(i + 1) % m])
+                          for i in range(m)]
+    straight: int = sum(1 for b in bends if b < 0.06)
+    curved: int = sum(1 for b in bends if b > 0.10)
+    if straight == m - 1 and curved == 1:
+        return "扇形"
     return None
 
 
@@ -270,15 +573,42 @@ def classify_circle_or_ellipse(contour: np.ndarray, area: float, peri: float) ->
     return "其他"
 
 
-def classify_shape(contour: np.ndarray, hull: np.ndarray, approx: np.ndarray, area: float, peri: float) -> str:
-    """根据顶点数与几何特征综合分类。
-    contour: 原轮廓（用于扇形检测）；hull/approx: 凸包拟合结果。"""
-    # 扇形是凹形，凸包会丢失弧线特征，必须先基于原轮廓检测
-    sector = detect_sector(contour, peri)
-    if sector:
-        return sector
+def classify_shape(points: np.ndarray) -> str:
+    """对一条闭合笔画（(N,2) 的 (x,y) 点序列）做形状分类。
 
-    vertices = len(approx)
+    与旧版的区别：这里吃的是拆分后的单个图形轮廓，因此重叠图形
+    也能各自独立判断，而不是被当成一个整体的外轮廓。"""
+    contour: np.ndarray = points.reshape(-1, 1, 2).astype(np.int32)
+    area: float = abs(cv2.contourArea(contour))
+    if area < 1:
+        return "其他"
+    peri: float = cv2.arcLength(contour, True)
+    hull: np.ndarray = cv2.convexHull(contour)
+    hull_area: float = abs(cv2.contourArea(hull)) + 1e-9
+    solidity: float = area / hull_area
+    circularity: float = 4 * np.pi * area / (peri * peri + 1e-9)
+
+    # 1) 圆 / 椭圆：凸、接近正圆
+    if solidity > 0.92 and circularity > 0.80:
+        name: str = classify_circle_or_ellipse(contour, area, peri)
+        if name != "其他":
+            return name
+
+    # 2) 扇形：两条半径夹一段弧
+    if solidity > 0.90:
+        sector: Optional[str] = detect_sector(contour, peri)
+        if sector:
+            return sector
+
+    # 3) 明显凹陷又不是扇形的，不在本脚本识别的图形范围内
+    if solidity < 0.85:
+        return "其他"
+
+    # 4) 多边形：按顶点数细分
+    hull_peri: float = cv2.arcLength(hull, True)
+    approx: np.ndarray = cv2.approxPolyDP(hull, 0.015 * hull_peri, True)
+    approx = merge_close_vertices(approx, threshold=max(3.0, hull_peri * 0.005))
+    vertices: int = len(approx)
     if vertices == 3:
         return classify_triangle(approx)
     if vertices == 4:
@@ -351,73 +681,72 @@ def draw_stats_panel(img: np.ndarray, stats: dict[str, int], font: ImageFont) ->
 
 # ============================ 主识别流程 ============================
 
-def detect_shapes(image_path: str, min_area_ratio: float = 0.001, save: bool = False, show: bool = True) -> None:
+def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
+                     ) -> list[list[tuple[int, int]]]:
+    """识别流程：笔迹二值化 → 细化 → 拆笔画链 → 按方向连续性重新组装成
+    完整闭合笔画。重叠处交叉的线条会在交叉点被正确分流，因此每个图形
+    都能独立得到自己的轮廓。"""
+    h, w = img.shape[:2]
+    img_area: float = float(h * w)
+    binary: np.ndarray = binarize_strokes(img, img_area)
+    skel: np.ndarray = skeletonize(binary)
+    nodes, chains = build_stroke_graph(skel)
+    attach_chain_ends(chains, nodes)
+    chains = drop_duplicate_chains(chains)
+    attach_chain_ends(chains, nodes)
+    pairing: dict = pair_chain_ends(nodes, chains)
+    loops: list[list[tuple[int, int]]] = trace_strokes(chains, pairing)
+
+    min_area: float = img_area * min_area_ratio
+    result: list[list[tuple[int, int]]] = []
+    for pts in loops:
+        contour = np.array([[p[1], p[0]] for p in pts], np.int32).reshape(-1, 1, 2)
+        area: float = abs(cv2.contourArea(contour))
+        if area < min_area:
+            continue  # 交叉点残留的小环、笔尖回勾等噪声
+        peri: float = cv2.arcLength(contour, True)
+        if peri > 0 and area / (peri * peri) < 1e-4:
+            continue  # 极端狭长的细条
+        result.append(pts)
+    return result
+
+
+def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
+                  save: bool = False, show: bool = True) -> None:
     # 1. 读取图像
     img = cv2.imread(image_path)
     if img is None:
         print(f"错误：无法读取图像文件 '{image_path}'")
         return
     output_img = img.copy()
-    h, w = img.shape[:2]
-    img_area = h * w
     font = get_chinese_font(size=22)
     small_font = get_chinese_font(size=18)
 
-    # 2. 自适应预处理：CLAHE 对比度增强 + 高斯模糊 + 自适应 Canny + 形态学闭运算
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    gray = clahe.apply(gray)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = auto_canny(blurred)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)  # 连接断裂边缘
-
-    # 3. 寻找轮廓
-    contours, _ = cv2.findContours(
-        edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 2. 拆分笔画，得到每个图形自己的闭合轮廓
+    loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
 
     stats: dict[str, int] = {}
-    min_area: float = img_area * min_area_ratio
-
-    for contour in contours:
-        area: float = cv2.contourArea(contour)
-        if area < min_area:
-            continue
-        peri: float = cv2.arcLength(contour, True)
-        # 过滤极端狭长的噪点（面积/周长² 过小）
-        if peri > 0 and area / (peri * peri) < 1e-4:
-            continue
-
-        # 4. 取凸包，避免凹陷干扰顶点判断
-        hull: np.ndarray = cv2.convexHull(contour)
-        hull_peri: float = cv2.arcLength(hull, True)
-
-        # 5. 自适应多边形拟合 + 去重顶点
-        epsilon: float = 0.015 * hull_peri
-        approx: np.ndarray = cv2.approxPolyDP(hull, epsilon, True)
-        approx: np.ndarray = merge_close_vertices(
-            approx, threshold=max(3.0, hull_peri * 0.005))
-        if len(approx) < 3:
-            continue
-
-        # 6. 形状分类（contour 用于扇形检测，hull/approx 用于多边形分类）
-        shape_name: str = classify_shape(
-            contour, hull, approx, area, hull_peri)
+    for pts in loops:
+        points: np.ndarray = np.array([[p[1], p[0]] for p in pts], np.int32)
+        shape_name: str = classify_shape(points)
+        if shape_name == "其他":
+            continue  # 不属于可识别图形，不输出
         stats[shape_name] = stats.get(shape_name, 0) + 1
 
-        # 7. 绘制轮廓与标签
-        x, y, bw, bh = cv2.boundingRect(approx)
+        # 3. 绘制轮廓与标签
         color: tuple[int, int, int] = SHAPE_COLORS.get(shape_name, (0, 255, 0))
-        cv2.drawContours(output_img, [approx], -1, color, 2)
+        cv2.polylines(output_img, [points.reshape(-1, 1, 2)], True, color, 2)
+        x, y, bw, bh = cv2.boundingRect(points.reshape(-1, 1, 2))
+        ty: int = max(y - 26, 18)
         output_img = put_chinese_text(
-            output_img, shape_name, (x, y - 26), font,
+            output_img, shape_name, (x, ty), font,
             color=color, bg_color=(255, 255, 255)
         )
 
-    # 8. 叠加统计面板
+    # 4. 叠加统计面板
     output_img: np.ndarray = draw_stats_panel(output_img, stats, small_font)
 
-    # 9. 打印统计
+    # 5. 打印统计
     print("--- 识别统计结果 ---")
     total = 0
     for k, v in stats.items():
@@ -426,7 +755,7 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001, save: bool = F
     print(f"总计: {total} 个")
     print("--------------------")
 
-    # 10. 保存 / 显示
+    # 6. 保存 / 显示
     if save:
         base, ext = os.path.splitext(image_path)
         out_path = f"{base}_result{ext}"
@@ -448,7 +777,7 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001, save: bool = F
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="几何形状识别")
+    parser = argparse.ArgumentParser(description="几何形状识别（支持相互重叠的图形）")
     parser.add_argument("image", nargs="?", default="test.png", help="输入图像路径")
     parser.add_argument("--save", action="store_true", help="保存结果图像")
     parser.add_argument("--min-area-ratio", type=float, default=0.001,

@@ -1616,6 +1616,16 @@ def _prune_thin_parts(mask: np.ndarray, max_radius: int = 5) -> np.ndarray:
     return _keep_main_part(opened, mask)
 
 
+def _mask_solidity(mask: np.ndarray) -> float:
+    """掩码主体轮廓的填充率（面积 / 凸包面积）。"""
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return 0.0
+    contour: np.ndarray = max(contours, key=cv2.contourArea)
+    return float(abs(cv2.contourArea(contour))
+                 / (abs(cv2.contourArea(cv2.convexHull(contour))) + 1e-9))
+
+
 def _refine_with_grabcut(img: np.ndarray, mask: np.ndarray,
                         erode_px: int = 5, iters: int = 5) -> np.ndarray:
     """GrabCut 精修：掩码内核作确定前景，画面边框作确定背景。
@@ -1829,6 +1839,12 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         comp = _prune_thin_parts(comp)
         erode_px: int = int(np.clip(0.025 * min(bw, bh), 3, 9))
         comp = _refine_with_grabcut(small, comp, erode_px=erode_px)
+        # GrabCut 会顺着颜色把吊线、挂绳这类细东西一起长回来，剪一遍再分析轮廓。
+        # 只有剪完「更像一整块」时才采用：剪掉的若是物体本身的薄边（橡皮露头这种），
+        # 填充率反而会掉，那就保留原掩码
+        pruned: np.ndarray = _prune_thin_parts(comp)
+        if _mask_solidity(pruned) > _mask_solidity(comp) + 0.05:
+            comp = pruned
         comp = _drop_glare_lobe(comp, lab, grad)
         comp = _cut_weak_boundary(comp, grad)
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,

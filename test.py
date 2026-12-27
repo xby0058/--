@@ -734,15 +734,14 @@ def detect_sector(contour: np.ndarray, area: float) -> Optional[dict]:
     return dict(center=pts[tip].tolist(), radius=radius, angle=angles[tip_pos])
 
 
-def _min_window_bend(pts: np.ndarray, frac: float = 0.10,
-                     samples: int = 72) -> float:
-    """轮廓上等长滑动窗口的最小拱度。圆/椭圆处处弯曲，而多边形必有笔直一段，
-    扇形有两条笔直半径，所以「最小拱度」能把圆形类和直边图形分开。"""
+def _window_bends(pts: np.ndarray, frac: float = 0.10,
+                  samples: int = 72) -> list[float]:
+    """轮廓上等长滑动窗口的拱度（窗口内点到两端连线的最大距离 / 弦长）。"""
     n: int = len(pts)
     span: int = max(8, int(round(n * frac)))
     if n < 3 * span:
-        return 1.0
-    best: float = 1e9
+        return []
+    bends: list[float] = []
     for start in range(0, n, max(1, n // samples)):
         end: int = (start + span) % n
         seg: np.ndarray = (np.vstack([pts[start:], pts[:end]])
@@ -754,9 +753,19 @@ def _min_window_bend(pts: np.ndarray, frac: float = 0.10,
         ab: np.ndarray = b - a
         proj: np.ndarray = np.clip(((seg - a) @ ab) / (chord * chord), 0.0, 1.0)
         closest: np.ndarray = a + proj[:, None] * ab
-        best = min(best,
-                   float(np.linalg.norm(seg - closest, axis=1).max()) / chord)
-    return best
+        bends.append(float(np.linalg.norm(seg - closest, axis=1).max()) / chord)
+    return bends
+
+
+def _min_window_bend(pts: np.ndarray, frac: float = 0.10,
+                     samples: int = 72) -> float:
+    """轮廓上等长滑动窗口的最小拱度。
+
+    圆处处弯曲；多边形必有笔直一段；长短轴比大的椭圆则在短轴附近近乎笔直
+    （1.6:1 的椭圆能低到 0.019），所以门槛取 0.015：真的直边（多边形、灯罩
+    边沿）都在 0.011 以下，椭圆还在门槛之上。"""
+    bends: list[float] = _window_bends(pts, frac, samples)
+    return min(bends) if bends else 1.0
 
 
 def _circle_fit_error(pts: np.ndarray) -> float:
@@ -800,15 +809,14 @@ def classify_round_shape(contour: np.ndarray, area: float) -> str:
     pts: np.ndarray = contour.reshape(-1, 2).astype(np.float64)
     if len(pts) < 24:
         return "其他"
-    bend: float = _min_window_bend(pts)
-    if bend < 0.02:
-        return "其他"  # 存在笔直段 → 多边形或扇形
+    if _min_window_bend(pts) < 0.015:
+        return "其他"  # 有明显的笔直段 → 直边图形或扇形
     rect = cv2.minAreaRect(contour)
     w, h = rect[1]
     if w <= 0 or h <= 0:
         return "其他"
     aspect: float = max(w, h) / (min(w, h) + 1e-9)
-    if aspect < 1.20 and bend > 0.03 and _circle_fit_error(pts) < 0.055:
+    if aspect < 1.20 and _circle_fit_error(pts) < 0.055:
         return "圆形"
     if 1.15 < aspect < 3.0 and _ellipse_fit_error(contour) < 0.07:
         return "椭圆"
@@ -1025,6 +1033,18 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
         # 多边形。面积、周长仍用取整轮廓，数值更接近像素统计
         name: str = classify_round_shape(
             points.reshape(-1, 1, 2).astype(np.float32), area)
+        if name in ("圆形", "椭圆"):
+            # 再跟折线拟合比一次：真的圆/椭圆用七八段弦去逼近，误差要比椭圆
+            # 自身大一个量级；直边图形反过来——六边形、正方形用折线拟合几乎
+            # 零误差。折线明显更贴就说明这是多边形，交给后面的分支
+            verts: np.ndarray = merge_short_edges(extract_polygon(
+                hull, max_vertices=8 if photo else 7, angle_tol=150.0))
+            if len(verts) >= 3:
+                poly_err: float = _polyline_distance(points, verts)
+                ell_err: float = (_ellipse_fit_error(contour)
+                                  * math.sqrt(area / math.pi))
+                if poly_err < 0.8 * ell_err:
+                    name = "其他"
         if name == "圆形":
             moments = cv2.moments(contour)
             if moments["m00"] > 0:

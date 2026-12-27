@@ -958,6 +958,26 @@ def _long_thin_rect(contour: np.ndarray, area: float,
     return float(long_side), float(short_side)
 
 
+def _smooth_perimeter(points: np.ndarray) -> float:
+    """沿平滑后的轮廓量周长，用来判圆度。
+
+    骨架化后的轮廓是像素台阶：斜边被切成锯齿，弧长会被抬高 5% 上下（圆的面积
+    却只差千分之几），圆度 4πA/P² 跟着掉到 0.68，长宽比稍大的椭圆就被挤出
+    圆形/椭圆分支、退化成六边形七边形。周长报给用户时仍用真实轮廓，这里只做
+    一次环形滑动平均把台阶噪声压掉。"""
+    pts: np.ndarray = np.asarray(points, np.float64).reshape(-1, 2)
+    n: int = len(pts)
+    if n < 16:
+        return float(cv2.arcLength(pts.reshape(-1, 1, 2).astype(np.int32), True))
+    k: int = max(3, int(round(n * 0.02))) | 1     # 奇数窗口
+    kernel: np.ndarray = np.ones(k, np.float64) / k
+    ext: np.ndarray = np.vstack([pts[-k:], pts, pts[:k]])
+    sm: np.ndarray = np.stack([np.convolve(ext[:, i], kernel, mode="same")[k:k + n]
+                               for i in range(2)], axis=1)
+    closed: np.ndarray = np.vstack([sm, sm[:1]])
+    return float(np.linalg.norm(np.diff(closed, axis=0), axis=1).sum())
+
+
 def analyze_shape(points: np.ndarray, scale: Optional[float],
                   photo: bool = False) -> dict:
     """对一条闭合笔画做识别：返回图形类别、细分特性与尺寸信息。
@@ -971,7 +991,8 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
     hull: np.ndarray = cv2.convexHull(contour)
     hull_area: float = abs(cv2.contourArea(hull)) + 1e-9
     solidity: float = area / hull_area
-    circularity: float = 4 * np.pi * area / (peri * peri + 1e-9)
+    peri_smooth: float = _smooth_perimeter(points)
+    circularity: float = 4 * np.pi * area / (peri_smooth * peri_smooth + 1e-9)
 
     def result(name: str, group: str, lines: list[str]) -> dict:
         return dict(name=name, group=group, lines=lines, contour=points)

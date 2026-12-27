@@ -1558,6 +1558,56 @@ def _photo_foreground(small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return mask, lab
 
 
+def _split_touching_objects(mask: np.ndarray, lab: np.ndarray) -> np.ndarray:
+    """把被闭运算粘成一片的多个物体按各自的核心拆开。
+
+    一排贴纸、一摞卡片之间只隔十来像素，前景掩码的闭运算会把它们连成一整块；
+    整块的轮廓既不是长方形也不是任何单一形状，只能当「其他」丢掉。这里用强
+    阈值核心（鲜艳或明显更亮的主体）当分水岭种子做最近核心划分，再各自内缩
+    一像素断开。
+
+    判定要不要拆：一块里有 3 个以上核心直接拆；只有 2 个核心时，先看两个
+    核心的「分界线」是不是一道细腰——粘在一起的两张贴纸在接缝处只有几个
+    像素厚，而一个物体身上两块亮斑之间是宽厚的实体，不该被切开。"""
+    area_img: float = float(mask.size)
+    lum_hi, _, chr_hi, _ = _photo_background_cues(lab)
+    L: np.ndarray = lab[:, :, 0]
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    strong: np.ndarray = ((L > lum_hi) | (chroma > chr_hi)).astype(np.uint8)
+    num_s, strong_labels, stats_s, _ = cv2.connectedComponentsWithStats(
+        strong, connectivity=8)
+    seeds: list[int] = [i for i in range(1, num_s)
+                        if stats_s[i, cv2.CC_STAT_AREA] >= area_img * 0.005]
+    if len(seeds) < 3:
+        return mask
+    num, labels, _, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out: np.ndarray = mask.copy()
+    kernel: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    for i in range(1, num):
+        comp: np.ndarray = labels == i
+        inside: list[int] = [s for s in seeds if np.any(strong_labels[comp] == s)]
+        # 只有 3 个以上核心才拆：一个物体上偶尔有第二块亮斑，两个都能凑巧，
+        # 但「一块里挤着三四个各自独立的核心」基本就是一堆挨着的物体了
+        if len(inside) < 3:
+            continue
+        best_d: np.ndarray = np.full(mask.shape, np.inf, np.float32)
+        best_k: np.ndarray = np.zeros(mask.shape, np.int32)
+        for k, s in enumerate(inside):
+            # 到第 k 个核心的最近距离：核心之外的距离场，核心内部为 0
+            free: np.ndarray = (strong_labels != s).astype(np.uint8) * 255
+            dist: np.ndarray = cv2.distanceTransform(free, cv2.DIST_L2, 5)
+            closer: np.ndarray = comp & (dist < best_d)
+            best_d[closer] = dist[closer]
+            best_k[closer] = k + 1
+        out[comp] = 0
+        for k in range(1, len(inside) + 1):
+            piece: np.ndarray = (comp & (best_k == k)).astype(np.uint8) * 255
+            piece = cv2.erode(piece, kernel)  # 内缩一像素，保证彼此不再连通
+            out[piece > 0] = 255
+    return out
+
+
 def _drop_glare_lobe(mask: np.ndarray, lab: np.ndarray,
                      grad: np.ndarray) -> np.ndarray:
     """按物体自身的彩度建前景模型，去掉连在物体边上的「灰白反光块」。
@@ -1675,11 +1725,15 @@ def _is_surface_glare(mask: np.ndarray, lab: np.ndarray,
 
 
 def _refine_with_grabcut(img: np.ndarray, mask: np.ndarray,
-                        erode_px: int = 5, iters: int = 5) -> np.ndarray:
+                        erode_px: int = 5, iters: int = 5,
+                        block: Optional[np.ndarray] = None) -> np.ndarray:
     """GrabCut 精修：掩码内核作确定前景，画面边框作确定背景。
 
     阈值掩码只能保证「大致在物体上」，边界会被阴影、反光啃掉几块。让
-    GrabCut 按颜色模型重新分配一次，边界会贴回真实的物体轮廓。"""
+    GrabCut 按颜色模型重新分配一次，边界会贴回真实的物体轮廓。
+
+    block 是「别的候选块」占住的像素，一律当确定背景：一排同色贴纸彼此只隔
+    十来像素，不拦住的话 GrabCut 会顺着颜色把它们串成一大块。"""
     h, w = mask.shape
     core: np.ndarray = cv2.erode(
         (mask > 0).astype(np.uint8),
@@ -1693,6 +1747,8 @@ def _refine_with_grabcut(img: np.ndarray, mask: np.ndarray,
     gc[-band:, :] = cv2.GC_BGD
     gc[:, :band] = cv2.GC_BGD
     gc[:, -band:] = cv2.GC_BGD
+    if block is not None:
+        gc[block > 0] = cv2.GC_BGD
     bg_model = np.zeros((1, 65), np.float64)
     fg_model = np.zeros((1, 65), np.float64)
     try:
@@ -1899,6 +1955,7 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                                     interpolation=cv2.INTER_AREA)
                          if scale < 1.0 else img.copy())
     mask, lab = _photo_foreground(small)
+    mask = _split_touching_objects(mask, lab)
     L: np.ndarray = lab[:, :, 0]
     grad: np.ndarray = cv2.magnitude(
         cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3),
@@ -1908,10 +1965,18 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
     small_h, small_w = small.shape[:2]
     min_ratio: float = max(0.008, min_area_ratio)
     shapes: list[np.ndarray] = []
+    big_blocks: int = int(sum(1 for i in range(1, num)
+                              if stats[i, cv2.CC_STAT_AREA] >= area_img * min_ratio))
     for i in range(1, num):
         if stats[i, cv2.CC_STAT_AREA] < area_img * min_ratio:
             continue
         comp: np.ndarray = _fill_mask_holes((labels == i).astype(np.uint8) * 255)
+        # 画面里有一堆大小相近的候选块（一排贴纸）时，别的块占住的像素不许长进来：
+        # 一排同色贴纸彼此只隔十来像素，不设这个限制 GrabCut 会顺着颜色串成一大块
+        others: Optional[np.ndarray] = None
+        if big_blocks >= 3:
+            others = mask.copy()
+            others[labels == i] = 0
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_NONE)
         if not contours:
@@ -1926,7 +1991,8 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
             continue  # 轮廓上没有真实边缘：只是桌面的明暗分界
         comp = _prune_thin_parts(comp)
         erode_px: int = int(np.clip(0.025 * min(bw, bh), 3, 9))
-        comp = _refine_with_grabcut(small, comp, erode_px=erode_px)
+        comp = _refine_with_grabcut(small, comp, erode_px=erode_px,
+                                    block=others)
         # GrabCut 会顺着颜色把吊线、挂绳这类细东西一起长回来，剪一遍再分析轮廓。
         # 只有剪完「更像一整块」时才采用：剪掉的若是物体本身的薄边（橡皮露头这种），
         # 填充率反而会掉，那就保留原掩码

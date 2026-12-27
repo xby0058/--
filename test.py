@@ -1090,6 +1090,25 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
     if 5 <= n_vertices <= (8 if photo else 7):
         if max(sides) / (min(sides) + 1e-9) > 3.5:
             # 边长悬殊到这个程度，基本是几条笔画在交叉点串错了拼出来的假多边形
+            if photo:
+                # 实物轮廓的角被圆滑、被阴影啃过之后边长会很不均，改用正多边形
+                # 拟合再判一次（正六边形、正八边形这类物体的边长本来就相等）
+                best_n, best_err, best_verts = 0, 0.08, None
+                for n in range(5, 9):
+                    err, fit_verts = _fit_regular_polygon(points, n)
+                    if err < best_err:
+                        best_n, best_err, best_verts = n, err, fit_verts
+                if best_n:
+                    sides = side_lengths(best_verts)
+                    angles = interior_angles(best_verts)
+                    return result(["", "", "", "", "五边形", "六边形", "七边形",
+                                   "八边形"][best_n], "多边形", [
+                        f"边数 {best_n}",
+                        f"边长 {fmt_len_list(sides, scale)}（按正多边形拟合）",
+                        f"内角和 {sum(angles):.1f}°",
+                        f"周长 {fmt_len(peri, scale)}",
+                        f"面积 {fmt_area(area, scale)}",
+                    ])
             return result("其他", "其他", [
                 f"周长 {fmt_len(peri, scale)}",
                 f"面积 {fmt_area(area, scale)}",
@@ -1495,7 +1514,7 @@ def _photo_foreground(small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    return mask, L
+    return mask, lab
 
 
 def _prune_thin_parts(mask: np.ndarray, max_radius: int = 5) -> np.ndarray:
@@ -1635,6 +1654,51 @@ def _cut_weak_boundary(mask: np.ndarray, grad: np.ndarray,
     return mask
 
 
+def _edge_closed_shapes(small: np.ndarray, grad: np.ndarray,
+                        min_ratio: float) -> list[np.ndarray]:
+    """被强边缘围住的区域也算物体（物体和背景一样白/一样暗时用）。
+
+    白色开关面板贴在同样的白墙上，亮度和彩度都和背景没差别，阈值分割
+    完全分不开；但面板的边框、缝隙在梯度图上是很清楚的闭合边。"""
+    h, w = small.shape[:2]
+    area_img: float = float(h * w)
+    # 取梯度的高分位做阈值：物体的边框、缝隙是画面里最强的一批边缘
+    threshold: float = max(18.0, float(np.percentile(grad, 92.0)))
+    edges: np.ndarray = (grad > threshold).astype(np.uint8) * 255
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    free: np.ndarray = cv2.bitwise_not(edges)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
+    shapes: list[np.ndarray] = []
+    for i in range(1, num):
+        if stats[i, cv2.CC_STAT_AREA] < area_img * max(0.01, min_ratio):
+            continue
+        x, y, bw, bh = (stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP],
+                        stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT])
+        if x <= 1 or y <= 1 or x + bw >= w - 1 or y + bh >= h - 1:
+            continue  # 贴着画面边缘的是背景本身
+        comp: np.ndarray = _fill_mask_holes((labels == i).astype(np.uint8) * 255)
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            continue
+        contour: np.ndarray = max(contours, key=cv2.contourArea)
+        edge_band: np.ndarray = np.zeros_like(comp)
+        cv2.polylines(edge_band, [contour], True, 255, 3)
+        if float(grad[edge_band > 0].mean()) < 40.0:
+            continue
+        comp = cv2.morphologyEx(comp, cv2.MORPH_CLOSE,
+                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        # 边缘围出的区域常被内部的按钮、螺丝切出缺口，平滑要更狠一些
+        shapes.append(_smooth_contour(max(contours, key=cv2.contourArea),
+                                      sigma_frac=0.02))
+    shapes.sort(key=lambda p: -abs(cv2.contourArea(
+        p.reshape(-1, 1, 2).astype(np.int32))))
+    return shapes
+
+
 def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                       ) -> list[np.ndarray]:
     """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
@@ -1647,7 +1711,8 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
     small: np.ndarray = (cv2.resize(img, None, fx=scale, fy=scale,
                                     interpolation=cv2.INTER_AREA)
                          if scale < 1.0 else img.copy())
-    mask, L = _photo_foreground(small)
+    mask, lab = _photo_foreground(small)
+    L: np.ndarray = lab[:, :, 0]
     grad: np.ndarray = cv2.magnitude(
         cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3),
         cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3))
@@ -1685,6 +1750,9 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                 < area_img * min_ratio:
             continue
         shapes.append(smoothed / scale)  # 还原到原图坐标，尺寸才有意义
+    if not shapes:
+        # 亮度和彩度都分不开（白面板贴白墙、透明玻璃球）时，改用边缘围出的区域
+        shapes = [c / scale for c in _edge_closed_shapes(small, grad, min_ratio)]
     shapes.sort(key=lambda p: -abs(cv2.contourArea(
         p.reshape(-1, 1, 2).astype(np.int32))))
     return shapes
@@ -1731,16 +1799,30 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
 
     # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
     #    无法归类的图形不参与输出，直接丢弃
-    #    auto：先按手绘笔迹处理；一笔闭合笔画都没提到时，按实物照片重试
-    loops: list[np.ndarray] = ([] if mode == "photo"
-                               else find_shape_loops(img, min_area_ratio=min_area_ratio))
-    results: list[dict] = [res for res in (analyze_shape(pts, scale) for pts in loops)
-                           if res["name"] != "其他"]
-    if mode == "photo" or (mode == "auto" and not loops):
+    #    手绘笔迹和实物照片是两类问题：笔迹细、要拆笔画；照片里物体是一大块
+    #    色块。auto 用「照片模式能不能找到占画面 6% 以上的物体」来区分
+    h, w = img.shape[:2]
+    img_area: float = float(h * w)
+    stroke_results: list[dict] = []
+    if mode in ("auto", "stroke"):
+        loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
+        stroke_results = [res for res in
+                          (analyze_shape(pts, scale) for pts in loops)
+                          if res["name"] != "其他"]
+    photo_results: list[dict] = []
+    photo_is_photo: bool = False
+    if mode in ("auto", "photo"):
         photo_loops = find_photo_shapes(img, min_area_ratio=min_area_ratio)
-        results += [res for res in
-                    (analyze_shape(pts, scale, photo=True) for pts in photo_loops)
-                    if res["name"] != "其他"]
+        photo_results = [res for res in
+                         (analyze_shape(pts, scale, photo=True) for pts in photo_loops)
+                         if res["name"] != "其他"]
+        photo_is_photo = any(
+            abs(cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)))
+            > img_area * 0.06 for pts in photo_loops)
+    if mode == "photo" or (mode == "auto" and photo_is_photo):
+        results = photo_results
+    else:
+        results = stroke_results
 
     # 4. 控制台输出详情
     print_report(results, scale)

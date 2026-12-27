@@ -1798,6 +1798,46 @@ def _edge_closed_shapes(small: np.ndarray, grad: np.ndarray,
     return shapes
 
 
+def _dense_edge_shapes(small: np.ndarray, grad: np.ndarray,
+                       min_ratio: float = 0.05) -> list[np.ndarray]:
+    """密集细线连成一片的区域也算物体（百叶风口、格栅、条纹盒子）。
+
+    风口和它所在的墙一样白，但格栅是密密麻麻的短直线，梯度图上一片「繁荣」；
+    墙面则是平的。把边缘按高分位二值化，再用较大的核闭运算把相邻线条粘成
+    一整块，外轮廓就是风口的外框。面积门槛要高：镜头光斑、灯串这类小面积
+    的高频区域也会结块，但它们远小于「一个物件该占的画面比例」。"""
+    h, w = small.shape[:2]
+    area_img: float = float(h * w)
+    threshold: float = max(18.0, float(np.percentile(grad, 92.0)))
+    edges: np.ndarray = (grad > threshold).astype(np.uint8) * 255
+    edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    blob: np.ndarray = cv2.morphologyEx(
+        edges, cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(blob, connectivity=8)
+    shapes: list[np.ndarray] = []
+    for i in range(1, num):
+        if stats[i, cv2.CC_STAT_AREA] < area_img * min_ratio:
+            continue
+        x, y, bw, bh = (stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP],
+                        stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT])
+        if x <= 1 or y <= 1 or x + bw >= w - 1 or y + bh >= h - 1:
+            continue  # 贴边的是背景里的树冠、楼房
+        if bw > w * 0.85 and bh > h * 0.85:
+            continue
+        comp: np.ndarray = _fill_mask_holes((labels == i).astype(np.uint8) * 255)
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            continue
+        shapes.append(_smooth_contour(max(contours, key=cv2.contourArea),
+                                      sigma_frac=0.02))
+    shapes.sort(key=lambda p: -abs(cv2.contourArea(
+        p.reshape(-1, 1, 2).astype(np.int32))))
+    return shapes
+
+
 def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                       ) -> list[np.ndarray]:
     """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
@@ -1860,6 +1900,9 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
     if not shapes:
         # 亮度和彩度都分不开（白面板贴白墙、透明玻璃球）时，改用边缘围出的区域
         shapes = [c / scale for c in _edge_closed_shapes(small, grad, min_ratio)]
+    if not shapes:
+        # 连闭合边都没有、只有密集细线（百叶风口、格栅）时，按高频区取外框
+        shapes = [c / scale for c in _dense_edge_shapes(small, grad)]
     shapes.sort(key=lambda p: -abs(cv2.contourArea(
         p.reshape(-1, 1, 2).astype(np.int32))))
     return shapes

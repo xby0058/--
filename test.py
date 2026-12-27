@@ -1111,6 +1111,17 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
         ])
 
     if 5 <= n_vertices <= (8 if photo else 7):
+        if photo:
+            # 圆滑的实物（圆顶收纳盒、圆角盒子）用几段弦也总能凑出一个多边形，
+            # 但这些「边」其实是圆弧的弦。只有折线比椭圆解释得更贴时，顶点才
+            # 真的落在直边上，报 n 边形才成立
+            poly_err: float = _polyline_distance(points, verts)
+            ell_err: float = _ellipse_fit_error(contour) * math.sqrt(area / math.pi)
+            if poly_err > 1.5 * ell_err:
+                return result("其他", "其他", [
+                    f"周长 {fmt_len(peri, scale)}",
+                    f"面积 {fmt_area(area, scale)}",
+                ])
         if max(sides) / (min(sides) + 1e-9) > 3.5:
             # 边长悬殊到这个程度，基本是几条笔画在交叉点串错了拼出来的假多边形
             if photo:

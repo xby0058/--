@@ -1639,6 +1639,41 @@ def _overexposed_fraction(img: np.ndarray, mask: np.ndarray,
     return float(clipped[body].mean())
 
 
+def _is_surface_glare(mask: np.ndarray, lab: np.ndarray,
+                      grad: np.ndarray) -> bool:
+    """这块区域是不是「同一块台面被照亮」而不是一个独立物体。
+
+    木桌面上的反光斑只看亮度和彩度分不开：它比周围亮一大截，但因为照亮的
+    还是同一块木头，彩度和周围几乎一样；真实物体换了材质，彩度通常差很多
+    或明显更低（白纸、白面板反而是更淡）。再加一条「边界弱」——反光斑没有
+    真正的边，只有亮度的柔和过渡。三个条件同时成立才当成反光。"""
+    body: np.ndarray = mask > 0
+    if body.sum() < 100:
+        return False
+    small_k: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    ring_k: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    ring: np.ndarray = (cv2.dilate(mask, ring_k) > 0) & ~(cv2.dilate(mask, small_k) > 0)
+    if ring.sum() < 50:
+        return False
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    L: np.ndarray = lab[:, :, 0]
+    in_l: float = float(L[body].mean())
+    out_l: float = float(L[ring].mean())
+    in_c: float = float(chroma[body].mean())
+    out_c: float = float(chroma[ring].mean())
+    if in_l - out_l < 35.0:
+        return False
+    if not 0.75 <= in_c / (out_c + 1e-6) <= 1.20:
+        return False
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return False
+    band: np.ndarray = np.zeros_like(mask)
+    cv2.polylines(band, [max(contours, key=cv2.contourArea)], True, 255, 3)
+    return float(grad[band > 0].mean()) < 70.0
+
+
 def _refine_with_grabcut(img: np.ndarray, mask: np.ndarray,
                         erode_px: int = 5, iters: int = 5) -> np.ndarray:
     """GrabCut 精修：掩码内核作确定前景，画面边框作确定背景。
@@ -1902,6 +1937,8 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
             continue  # 主体大面积三通道过曝：是发光的路灯/信号灯，不是能测边的实物
         comp = _drop_glare_lobe(comp, lab, grad)
         comp = _cut_weak_boundary(comp, grad)
+        if _is_surface_glare(comp, lab, grad):
+            continue  # 台面反光斑：亮但彩度与周围一致、边界又软，不是物体
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_NONE)
         if not contours:

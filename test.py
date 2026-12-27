@@ -273,6 +273,27 @@ def build_stroke_graph(skel: np.ndarray) -> tuple[list[dict], list[dict]]:
     return nodes, chains
 
 
+def _merge_close_nodes(nodes: list[dict], max_dist: float = 14.0) -> list[dict]:
+    """把相距很近的交叉点合成一个。
+
+    两条笔画以小角度相交、或者相交处有毛刺时，同一个交叉会被切成相距十来个
+    像素的两三个小簇，每个簇只剩两条链：这种「两链节点」谁也不会分流，两个
+    图形就被串成一条环。合成一个节点，四条链才在同一张桌子上配对。"""
+    merged: list[dict] = []
+    for nd in nodes:
+        for other in merged:
+            d: float = float(np.hypot(nd["center"][0] - other["center"][0],
+                                      nd["center"][1] - other["center"][1]))
+            if d <= max_dist:
+                other["px"].extend(nd["px"])
+                other["center"] = (float(np.mean([p[1] for p in other["px"]])),
+                                   float(np.mean([p[0] for p in other["px"]])))
+                break
+        else:
+            merged.append(dict(px=list(nd["px"]), center=tuple(nd["center"])))
+    return merged
+
+
 def attach_chain_ends(chains: list[dict], nodes: list[dict],
                       radius: float = 11.0) -> None:
     """把每条链的两个端点登记到最近的交叉点节点（超出半径视为自由端）。"""
@@ -1490,6 +1511,7 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     binary: np.ndarray = binarize_strokes(img, img_area)
     skel: np.ndarray = skeletonize(binary)
     nodes, chains = build_stroke_graph(skel)
+    nodes = _merge_close_nodes(nodes)
     attach_chain_ends(chains, nodes)
     chains = drop_duplicate_chains(chains)
     attach_chain_ends(chains, nodes)

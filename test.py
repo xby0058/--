@@ -937,6 +937,59 @@ def calibrate_scale_interactive(img: np.ndarray, font: ImageFont) -> Optional[fl
 
 # ============================ 主识别流程 ============================
 
+def _loop_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """两个闭合轮廓所围区域（填充）的交并比。"""
+    pad: int = 2
+    x0: int = int(min(a[:, 0].min(), b[:, 0].min())) - pad
+    y0: int = int(min(a[:, 1].min(), b[:, 1].min())) - pad
+    x1: int = int(max(a[:, 0].max(), b[:, 0].max())) + pad
+    y1: int = int(max(a[:, 1].max(), b[:, 1].max())) + pad
+    w, h = x1 - x0 + 1, y1 - y0 + 1
+    if w <= 0 or h <= 0:
+        return 0.0
+    mask_a: np.ndarray = np.zeros((h, w), np.uint8)
+    mask_b: np.ndarray = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask_a, [(a - [x0, y0]).astype(np.int32)], 255)
+    cv2.fillPoly(mask_b, [(b - [x0, y0]).astype(np.int32)], 255)
+    inter: int = int(np.count_nonzero(mask_a & mask_b))
+    union: int = int(np.count_nonzero(mask_a | mask_b))
+    return inter / union if union else 0.0
+
+
+def drop_duplicate_loops(loops: list[np.ndarray], iou: float = 0.80
+                         ) -> list[np.ndarray]:
+    """同一个图形被描出多条近乎重合的环（重复环）时只保留一条。
+
+    重叠图形在交叉点分流失败会同时走出「原图」和「抄近路」两条痕迹几乎一样
+    的环，它们描述的是同一个图形，必须去重，否则会重复报同一形状。
+    去重时优先保留填充更饱满（凸性更好）的那条，避免把干净轮廓丢掉、留下
+    被别的笔画带偏的脏轮廓。"""
+    def quality(loop: np.ndarray) -> tuple[float, float]:
+        contour = loop.astype(np.float32).reshape(-1, 1, 2)
+        area: float = abs(cv2.contourArea(contour))
+        hull_area: float = abs(cv2.contourArea(cv2.convexHull(contour))) + 1e-9
+        return (area / hull_area, area)
+
+    order: list[int] = sorted(range(len(loops)), key=lambda i: quality(loops[i]),
+                              reverse=True)
+    kept: list[np.ndarray] = []
+    kept_areas: list[float] = []
+    for i in order:
+        a: np.ndarray = loops[i].astype(float)
+        area_a: float = abs(cv2.contourArea(loops[i].astype(np.float32)))
+        duplicated: bool = False
+        for b, area_b in zip(kept, kept_areas):
+            if not 0.5 < area_a / (area_b + 1e-9) < 2.0:
+                continue
+            if _loop_iou(a, b.astype(float)) > iou:
+                duplicated = True
+                break
+        if not duplicated:
+            kept.append(loops[i])
+            kept_areas.append(area_a)
+    return kept
+
+
 def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
                      ) -> list[np.ndarray]:
     """笔迹二值化 → 细化 → 拆笔画链 → 按方向连续性还原成完整闭合笔画。
@@ -962,10 +1015,15 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
         if area < min_area:
             continue  # 交叉点残留的小环、笔尖回勾等噪声
         peri: float = cv2.arcLength(contour, True)
-        if peri > 0 and area / (peri * peri) < 0.004:
-            continue  # 极端狭长的细条（两条笔画交叉挤压出的缝隙）
+        if peri <= 0:
+            continue
+        hull_area: float = abs(cv2.contourArea(cv2.convexHull(contour)))
+        if area > hull_area * 1.02:
+            continue  # 自相交的乱环（面积超过自身凸包）
+        if 2.0 * area / peri < 8.0:
+            continue  # 过窄的细条、碎片（笔迹缝隙、页边阴影挤出的小环）
         result.append(contour.reshape(-1, 2))
-    return result
+    return drop_duplicate_loops(result)
 
 
 def print_report(results: list[dict], scale: Optional[float]) -> None:

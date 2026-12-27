@@ -597,7 +597,7 @@ def classify_quadrilateral(pts: np.ndarray) -> str:
     e0, e1, e2, e3 = edges
     max_e, min_e = max(edges), min(edges)
     angles: list[float] = interior_angles(pts)
-    has_right_angle: bool = all(abs(a - 90) < 15 for a in angles)
+    has_right_angle: bool = all(abs(a - 90) < 10 for a in angles)
     all_sides_equal: bool = (max_e - min_e) / (min_e + 1e-9) < 0.15
     opposite_equal: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.18
                             and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.18)
@@ -618,7 +618,7 @@ def classify_quadrilateral(pts: np.ndarray) -> str:
     if p01_23 and p12_30:
         return "平行四边形"
     if p01_23 or p12_30:
-        right_count: int = sum(1 for a in angles if abs(a - 90) < 15)
+        right_count: int = sum(1 for a in angles if abs(a - 90) < 10)
         if right_count >= 2:
             return "直角梯形"
         leg_ratio: float = (e1 / (e3 + 1e-9)) if p01_23 else (e0 / (e2 + 1e-9))

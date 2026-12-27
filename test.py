@@ -617,11 +617,12 @@ def triangle_traits(sides: list[float], angles: list[float]) -> list[str]:
 
 
 def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
-                           parallel_tol: float = 15.0) -> str:
+                           parallel_tol: float = 15.0,
+                           comp_tol: float = 12.0) -> str:
     """四边形子分类：正方形/长方形/菱形/平行四边形/直角梯形/等腰梯形/普通梯形/四边形。
 
-    right_tol / parallel_tol 是直角与平行的容差：手绘按 10°/15°，照片里的
-    实物被透视拉过，容差要放宽。"""
+    right_tol / parallel_tol / comp_tol 是直角、平行与「对角互补」的容差：手绘
+    按 10°/15°/12°，照片里的实物被透视拉过，容差要放宽。"""
     edges: list[float] = side_lengths(pts)
     e0, e1, e2, e3 = edges
     max_e, min_e = max(edges), min(edges)
@@ -654,19 +655,22 @@ def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
         right_count: int = sum(1 for a in angles if abs(a - 90) < right_tol)
         if right_count >= 2:
             return "直角梯形"
-        # 照片倾斜会让直角梯形的两个底角变成 74°/106°（一对互补角 ≈ 180°），
-        # 不再落在 ±10° 的直角容差里。等腰梯形的两组对角也互补（如 68+112=180），
-        # 但它的两条腰等长。靠「腰长比」区分：
-        #   - 腰长接近（0.85~1.18）+ 互补对角 → 等腰梯形
-        #   - 腰长悬殊 + 互补角对 → 被拍歪的直角梯形
+        # 只要有一组对边平行，两条腰两端的角就必然互补（平行线同旁内角），按相邻
+        # 角判「存在互补角对」对任何梯形都成立，区分不了任何东西。等腰梯形真正的
+        # 角度特征是圆内接四边形：两组「对角」互补（如 68+112=180），配合两腰等长
+        # 才能判等腰。直角梯形不是圆内接四边形，对角互补这一条正好挡住腰长差了
+        # 一成的直角梯形被 0.85~1.18 的腰长容差放进来。
         leg_ratio: float = (e1 / (e3 + 1e-9)) if p01_23 else (e0 / (e2 + 1e-9))
-        comp_pairs: list[bool] = [
-            abs(angles[i] + angles[(i + 1) % 4] - 180.0) < 12.0 for i in range(4)]
-        is_isosceles: bool = 0.85 < leg_ratio < 1.18
-        if sum(comp_pairs) >= 2 and not is_isosceles:
-            return "直角梯形"
-        if is_isosceles:
+        diag_comp: list[bool] = [
+            abs(angles[i] + angles[(i + 2) % 4] - 180.0) < comp_tol for i in range(2)]
+        if 0.85 < leg_ratio < 1.18 and sum(diag_comp) >= 2:
             return "等腰梯形"
+        # 照片倾斜会把直角梯形的底角拉成 74°/106°，落不进 ±right_tol 的直角容差。
+        # 放宽到 18° 再数一次：直角梯形本来就有两个 90°（垂直于底的那条腰两端），
+        # 倾斜后仍成对地靠近 90°；普通梯形的两条腰都不垂直，凑不出两个
+        loose_right: int = sum(1 for a in angles if abs(a - 90) < 18.0)
+        if loose_right >= 2:
+            return "直角梯形"
         return "普通梯形"
     return "四边形"
 
@@ -1179,7 +1183,8 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
 
     if n_vertices == 4:
         # 照片里的实物被透视拉过：直角、平行的容差都放宽一档
-        name = (classify_quadrilateral(verts, right_tol=12.0, parallel_tol=25.0)
+        name = (classify_quadrilateral(verts, right_tol=12.0, parallel_tol=25.0,
+                                       comp_tol=16.0)
                 if photo else classify_quadrilateral(verts))
         angles = interior_angles(verts)
         return result(name, "四边形", [

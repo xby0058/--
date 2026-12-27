@@ -1069,6 +1069,19 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                     best_n, best_err, verts = n, err, fit_verts
     n_vertices: int = len(verts)
     sides: list[float] = side_lengths(verts)
+    # 拟合出的多边形到底跟轮廓贴不贴合：轮廓点到多边形的平均距离（按物体尺度
+    # 归一化）。照片里常把弯曲边界间的缝隙、树冠围出的天空硬塞成四边形，这时
+    # 残差很大；真实直边物体（牌子、盒子）残差很小
+    resid: float = (_polyline_distance(points, verts)
+                    / math.sqrt(max(area, 1.0))) if photo else 0.0
+
+    # 照片模式下多边形对不上轮廓（残差超过物体尺度的 4.5%）就别硬套形状名：
+    # 照片里这种「轮廓」多半是两道弯曲边界夹出的缝、树叶围出的天空
+    if photo and resid > 0.045 and n_vertices <= 4:
+        return result("其他", "其他", [
+            f"周长 {fmt_len(peri, scale)}",
+            f"面积 {fmt_area(area, scale)}",
+        ])
 
     if n_vertices == 3:
         angles: list[float] = interior_angles(verts)
@@ -1120,6 +1133,19 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                                    "八边形"][best_n], "多边形", [
                         f"边数 {best_n}",
                         f"边长 {fmt_len_list(sides, scale)}（按正多边形拟合）",
+                        f"内角和 {sum(angles):.1f}°",
+                        f"周长 {fmt_len(peri, scale)}",
+                        f"面积 {fmt_area(area, scale)}",
+                    ])
+                if resid < 0.02:
+                    # 拟合不出正多边形，但多边形本身贴得很准：边长不均只是因为
+                    # 它不是等边图形（直边长的卡片、带切角的标签），边数可信，
+                    # 照实报 n 边形
+                    angles = interior_angles(verts)
+                    return result(["", "", "", "", "", "五边形", "六边形", "七边形",
+                                   "八边形"][n_vertices], "多边形", [
+                        f"边数 {n_vertices}",
+                        f"边长 {fmt_len_list(sides, scale)}",
                         f"内角和 {sum(angles):.1f}°",
                         f"周长 {fmt_len(peri, scale)}",
                         f"面积 {fmt_area(area, scale)}",
@@ -1738,6 +1764,8 @@ def _edge_closed_shapes(small: np.ndarray, grad: np.ndarray,
                         stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT])
         if x <= 1 or y <= 1 or x + bw >= w - 1 or y + bh >= h - 1:
             continue  # 贴着画面边缘的是背景本身
+        if bw > w * 0.85 and bh > h * 0.85:
+            continue  # 两个方向都几乎铺满画面：树叶围出的天空这类背景残留
         comp: np.ndarray = _fill_mask_holes((labels == i).astype(np.uint8) * 255)
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_NONE)
@@ -1779,6 +1807,7 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3))
     num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     area_img: float = float(mask.size)
+    small_h, small_w = small.shape[:2]
     min_ratio: float = max(0.008, min_area_ratio)
     shapes: list[np.ndarray] = []
     for i in range(1, num):
@@ -1791,8 +1820,8 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
             continue
         contour: np.ndarray = max(contours, key=cv2.contourArea)
         x, y, bw, bh = cv2.boundingRect(contour)
-        if bw * bh > area_img * 0.95:
-            continue  # 几乎铺满画面：整片背景的残留，不是物体
+        if bw > small_w * 0.85 and bh > small_h * 0.85:
+            continue  # 两个方向都几乎铺满画面：整片背景（天空、墙面）的残留
         edge_band: np.ndarray = np.zeros_like(comp)
         cv2.polylines(edge_band, [contour], True, 255, 3)
         if float(grad[edge_band > 0].mean()) < 40.0:

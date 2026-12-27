@@ -2,6 +2,7 @@ from typing import *
 import os
 import sys
 import glob
+import math
 import argparse
 import cv2
 import numpy as np
@@ -66,7 +67,7 @@ def get_chinese_font(size: int = 24) -> ImageFont:
 
 
 def put_chinese_text(img, text, position, font, color=(0, 0, 255), bg_color=None):
-    """在 OpenCV 图像上绘制中文文字，可选白色背景框提高可读性。"""
+    """在 OpenCV 图像上绘制中文文字，可选背景框提高可读性。"""
     pil_img: Image.Image = Image.fromarray(
         cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
     draw: ImageDraw.ImageDraw = ImageDraw.Draw(pil_img)
@@ -96,7 +97,7 @@ def merge_close_vertices(approx: np.ndarray, threshold: float = 5.0) -> np.ndarr
     return np.array(merged, dtype=np.int32).reshape(-1, 1, 2)
 
 
-def binarize_strokes(img: np.ndarray, scale_area: float) -> np.ndarray:
+def binarize_strokes(img: np.ndarray, img_area: float) -> np.ndarray:
     """提取笔迹二值图（255=笔画）。Otsu 失败时退回自适应阈值。"""
     gray: np.ndarray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
@@ -110,7 +111,7 @@ def binarize_strokes(img: np.ndarray, scale_area: float) -> np.ndarray:
                                        cv2.THRESH_BINARY_INV, block, 8)
     # 去掉纸面噪点（小连通域）
     num, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    min_noise: float = scale_area * 5e-5
+    min_noise: float = img_area * 5e-5
     clean: np.ndarray = np.zeros_like(binary)
     for i in range(1, num):
         if stats[i, cv2.CC_STAT_AREA] >= min_noise:
@@ -198,13 +199,13 @@ def _walk_chain(start: tuple[int, int], mask: np.ndarray,
 def build_stroke_graph(skel: np.ndarray) -> tuple[list[dict], list[dict]]:
     """把骨架拆成「交叉点节点 + 笔画链」。
 
-    交叉点用膨胀合并成一簇（避免一个 X 拆成多个节点），链是节点之间的
-    单像素折线。这样重叠图形的公共穿越点就被显式建模出来了。"""
+    交叉点用圆形膨胀合并成一簇（一个 X 交叉只算一个节点），链是节点之间
+    的单像素折线。重叠图形的公共穿越点因此被显式建模出来。"""
     skel_bool: np.ndarray = skel > 0
     xnum: np.ndarray = crossing_number(skel_bool)
     junction: np.ndarray = (xnum >= 3) & skel_bool
-    # 平缓交叉处的交叉点会分散成相距几个像素的一簇，用圆形膨胀把同一处
-    # 交叉合并成一个节点，否则交叉点两侧会被误判成两个岔口
+    # 平缓交叉处的交叉点会分散成相距几个像素的一簇，先合并成一个节点，
+    # 否则交叉点两侧会被误判成两个岔口
     zone_kernel: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
     dilated: np.ndarray = cv2.dilate(junction.astype(np.uint8), zone_kernel)
     node_mask: np.ndarray = (dilated > 0) & skel_bool
@@ -292,7 +293,7 @@ def drop_duplicate_chains(chains: list[dict], tol: float = 6.5,
 def pair_chain_ends(nodes: list[dict], chains: list[dict],
                     gap_radius: float = 40.0, gap_cost: float = 0.30) -> dict:
     """在每个交叉点上按「方向连续」两两配对链端点，再把靠得很近的自由端
-    （笔迹断裂处）跨间隙接上，从而得到完整笔画的走向。"""
+    （笔迹断裂处）跨间隙接上，从而还原出完整笔画的走向。"""
     pairing: dict[tuple[int, int], tuple[int, int]] = {}
 
     def match(items: list[tuple[int, int, np.ndarray]]):
@@ -364,10 +365,10 @@ def pair_chain_ends(nodes: list[dict], chains: list[dict],
 
 
 def trace_strokes(chains: list[dict], pairing: dict) -> list[list[tuple[int, int]]]:
-    """按配对关系把链串成完整笔画；闭合且面积不太小的就是图形轮廓。"""
+    """按配对关系把链串成完整笔画，返回每笔画的有序像素序列。"""
     used: set[int] = set()
     loops: list[list[tuple[int, int]]] = []
-    # 自身就是闭环的链（独立且不与任何图形相交）
+    # 自身就是闭环的链（不与任何图形相交的独立轮廓）
     for ci, ch in enumerate(chains):
         if ch["closed"] and len(ch["poly"]) >= 8:
             loops.append(list(ch["poly"]))
@@ -403,92 +404,24 @@ def angle_between(v1: np.ndarray, v2: np.ndarray) -> float:
     """计算两个向量夹角（度）。"""
     cos = np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9)
     cos = np.clip(cos, -1.0, 1.0)
-    return np.degrees(np.arccos(cos))
+    return float(np.degrees(np.arccos(cos)))
 
 
-def classify_triangle(approx: np.ndarray) -> str:
-    """三角形 5 类细分：等边/等腰/直角/钝角/锐角。"""
-    pts: np.ndarray = approx.reshape(3, 2).astype(np.float32)
-    # 三边长
-    sides: list[float] = sorted(np.linalg.norm(
-        pts[(i + 1) % 3] - pts[i]) for i in range(3))
-    a, b, c = sides  # a <= b <= c
-    # 三个内角（用余弦定理）
+def side_lengths(pts: np.ndarray) -> list[float]:
+    """多边形的边长列表。"""
+    n: int = len(pts)
+    return [float(np.linalg.norm(pts[(i + 1) % n] - pts[i])) for i in range(n)]
+
+
+def interior_angles(pts: np.ndarray) -> list[float]:
+    """多边形的内角列表（度）。"""
+    n: int = len(pts)
     angles: list[float] = []
-    for i in range(3):
-        p0, p1, p2 = pts[i], pts[(i + 1) % 3], pts[(i + 2) % 3]
-        v1: np.ndarray = p1 - p0
-        v2: np.ndarray = p2 - p0
+    for i in range(n):
+        v1: np.ndarray = pts[(i + 1) % n] - pts[i]
+        v2: np.ndarray = pts[(i - 1) % n] - pts[i]
         angles.append(angle_between(v1, v2))
-    max_angle: float = max(angles)
-    min_side, max_side = sides[0], sides[2]
-
-    # 优先级：等边 > 直角 > 钝角 > 等腰 > 锐角
-    # 等边：三边变异系数（标准差/均值）足够小
-    cv_sides: float = np.std(sides) / (np.mean(sides) + 1e-9)
-    if cv_sides < 0.03:
-        return "等边三角形"
-    if abs(max_angle - 90) < 8:
-        return "直角三角形"
-    if max_angle > 90 + 12:
-        return "钝角三角形"
-    # 等腰：恰好两边等长（等边/直角/钝角已排除）
-    ratios: list[float] = [sides[0] / sides[1],
-                           sides[1] / sides[2], sides[0] / sides[2]]
-    if any(0.9 < r < 1.1 for r in ratios):
-        return "等腰三角形"
-    return "锐角三角形"
-
-
-def classify_quadrilateral(approx: np.ndarray) -> str:
-    """四边形子分类：正方形/矩形/菱形/平行四边形/直角梯形/等腰梯形/普通梯形/四边形。"""
-    pts: np.ndarray = approx.reshape(4, 2).astype(np.float32)
-    # 四条边长度
-    edges: list[float] = [np.linalg.norm(
-        pts[(i + 1) % 4] - pts[i]) for i in range(4)]
-    e0, e1, e2, e3 = edges
-    max_e, min_e = max(edges), min(edges)
-    # 四个内角
-    angles: list[float] = []
-    for i in range(4):
-        v1: np.ndarray = pts[(i + 1) % 4] - pts[i]
-        v2: np.ndarray = pts[(i - 1) % 4] - pts[i]
-        angles.append(angle_between(v1, v2))
-    has_right_angle: bool = all(abs(a - 90) < 15 for a in angles)
-    all_sides_equal: bool = (max_e - min_e) / (min_e + 1e-9) < 0.15
-    opposite_equal: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.15
-                            and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.15)
-
-    # 判断对边是否平行
-    def is_parallel(a: int, b: int, c: int, d: int) -> bool:
-        ang: float = angle_between(pts[b] - pts[a], pts[d] - pts[c])
-        return ang < 15 or ang > 165
-
-    p_top_bottom: bool = is_parallel(0, 1, 2, 3)
-    p_left_right: bool = is_parallel(1, 2, 3, 0)
-
-    if all_sides_equal and has_right_angle:
-        return "正方形"
-    if opposite_equal and has_right_angle:
-        return "矩形"
-    if all_sides_equal and not has_right_angle:
-        return "菱形"
-    if p_top_bottom and p_left_right:
-        return "平行四边形"
-    if p_top_bottom or p_left_right:
-        # 梯形细分
-        right_count: int = sum(1 for a in angles if abs(a - 90) < 15)
-        if right_count >= 2:
-            return "直角梯形"
-        # 非平行边是否等长
-        if p_top_bottom:
-            leg_ratio: float = e1 / (e3 + 1e-9)
-        else:
-            leg_ratio: float = e0 / (e2 + 1e-9)
-        if 0.9 < leg_ratio < 1.1:
-            return "等腰梯形"
-        return "普通梯形"
-    return "四边形"
+    return angles
 
 
 def find_corners(pts: np.ndarray, k: int = 8, threshold: float = 35.0,
@@ -526,13 +459,103 @@ def segment_bend(pts: np.ndarray, s: int, e: int) -> float:
     return float(np.linalg.norm(seg - closest, axis=1).max()) / chord
 
 
-def detect_sector(contour: np.ndarray, peri: float) -> Optional[str]:
-    """扇形检测：边界由「一条笔直边 + 一段弧」或「两条笔直半径 + 一段弧」构成。
+# ============================ 形状分类（含细分与特性） ============================
 
-    手绘弧线既不圆也不规则，所以不用「共圆」判据，而是先用转角找尖角，
-    再逐段衡量拱度：除了要么笔直要么拱起之外，不应出现更多棱边。"""
-    if peri <= 0:
-        return None
+TRIANGLE_TRAITS: dict[str, str] = {
+    "等边": "三条边相等，三个内角都是 60°",
+    "等腰": "两条边相等，两个底角相等",
+    "直角": "有一个内角是 90°",
+    "钝角": "有一个内角大于 90°",
+    "锐角": "三个内角都小于 90°",
+}
+
+QUAD_TRAITS: dict[str, str] = {
+    "正方形": "四边相等，四个内角都是直角",
+    "长方形": "对边相等，四个内角都是直角",
+    "菱形": "四边相等，对角相等",
+    "平行四边形": "两组对边分别平行且相等",
+    "等腰梯形": "两腰相等，同一底上的两个底角相等",
+    "直角梯形": "有一条腰垂直于上、下底",
+    "普通梯形": "只有一组对边平行",
+    "四边形": "一般四边形",
+}
+
+
+def triangle_traits(sides: list[float], angles: list[float]) -> list[str]:
+    """三角形特性：等边 / 等腰 / 直角 / 钝角 / 锐角（可组合）。"""
+    s: list[float] = sorted(sides)
+    cv_sides: float = float(np.std(s) / (np.mean(s) + 1e-9))
+    max_angle: float = max(angles)
+    traits: list[str] = []
+    is_equilateral: bool = cv_sides < 0.05
+    if is_equilateral:
+        traits.append("等边")
+        return traits
+    # 等腰：存在两边之比接近 1
+    if (abs(s[0] - s[1]) / ((s[0] + s[1]) / 2) < 0.08
+            or abs(s[1] - s[2]) / ((s[1] + s[2]) / 2) < 0.08
+            or abs(s[0] - s[2]) / ((s[0] + s[2]) / 2) < 0.08):
+        traits.append("等腰")
+    if abs(max_angle - 90) <= 6:
+        traits.append("直角")
+    elif max_angle > 96:
+        traits.append("钝角")
+    elif max_angle < 84:
+        traits.append("锐角")
+    if not traits:
+        traits.append("锐角")
+    return traits
+
+
+def classify_quadrilateral(pts: np.ndarray) -> str:
+    """四边形子分类：正方形/长方形/菱形/平行四边形/直角梯形/等腰梯形/普通梯形/四边形。"""
+    edges: list[float] = side_lengths(pts)
+    e0, e1, e2, e3 = edges
+    max_e, min_e = max(edges), min(edges)
+    angles: list[float] = interior_angles(pts)
+    has_right_angle: bool = all(abs(a - 90) < 15 for a in angles)
+    all_sides_equal: bool = (max_e - min_e) / (min_e + 1e-9) < 0.15
+    opposite_equal: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.15
+                            and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.15)
+
+    def is_parallel(a: int, b: int, c: int, d: int) -> bool:
+        ang: float = angle_between(pts[b] - pts[a], pts[d] - pts[c])
+        return ang < 15 or ang > 165
+
+    p01_23: bool = is_parallel(0, 1, 2, 3)
+    p12_30: bool = is_parallel(1, 2, 3, 0)
+
+    if all_sides_equal and has_right_angle:
+        return "正方形"
+    if opposite_equal and has_right_angle:
+        return "长方形"
+    if all_sides_equal and not has_right_angle:
+        return "菱形"
+    if p01_23 and p12_30:
+        return "平行四边形"
+    if p01_23 or p12_30:
+        right_count: int = sum(1 for a in angles if abs(a - 90) < 15)
+        if right_count >= 2:
+            return "直角梯形"
+        leg_ratio: float = (e1 / (e3 + 1e-9)) if p01_23 else (e0 / (e2 + 1e-9))
+        if 0.9 < leg_ratio < 1.1:
+            return "等腰梯形"
+        return "普通梯形"
+    return "四边形"
+
+
+def corner_interior_angle(pts: np.ndarray, idx: int, k: int = 20) -> float:
+    """角点在轮廓上的内角（度）：用前后各 k 个点的方向估算。"""
+    n: int = len(pts)
+    v1: np.ndarray = pts[idx] - pts[(idx - k) % n]
+    v2: np.ndarray = pts[(idx + k) % n] - pts[idx]
+    return 180.0 - angle_between(v1, v2)
+
+
+def detect_sector(contour: np.ndarray) -> Optional[dict]:
+    """扇形检测：边界由「两条笔直半径 + 一段弧」构成（手绘弧可能并不圆）。
+
+    先用转角找尖角，再逐段衡量拱度：除了一条边明显拱起，其余边应当笔直。"""
     pts: np.ndarray = contour.reshape(-1, 2).astype(np.float32)
     if len(pts) < 32:
         return None
@@ -544,26 +567,33 @@ def detect_sector(contour: np.ndarray, peri: float) -> Optional[str]:
                           for i in range(m)]
     straight: int = sum(1 for b in bends if b < 0.06)
     curved: int = sum(1 for b in bends if b > 0.10)
-    if straight == m - 1 and curved == 1:
-        return "扇形"
-    return None
+    if not (straight == m - 1 and curved == 1):
+        return None
+    # 圆心取内角最小的角点，半径取它到其余角点的距离
+    angles: list[float] = [corner_interior_angle(pts, c) for c in corners]
+    tip_pos: int = int(np.argmin(angles))
+    if not (20.0 <= angles[tip_pos] <= 150.0):
+        return None  # 圆心角过小/过大，不像扇形（尖角应该是能看出来的角）
+    tip: int = corners[tip_pos]
+    others: list[int] = [c for j, c in enumerate(corners) if j != tip_pos]
+    radius: float = float(np.mean([np.linalg.norm(pts[o] - pts[tip])
+                                   for o in others]))
+    return dict(center=pts[tip].tolist(), radius=radius, angle=angles[tip_pos])
 
 
-def classify_circle_or_ellipse(contour: np.ndarray, area: float, peri: float) -> str:
+def classify_circle_or_ellipse(contour: np.ndarray, area: float, peri: float,
+                               angles: Optional[np.ndarray] = None) -> str:
     """通过圆度 + 填充率 + 长短轴比综合判断圆形/椭圆。"""
     circularity: float = 4 * np.pi * area / (peri * peri) if peri > 0 else 0
-    rect: tuple[tuple[float, float], tuple[float, float],
-                float] = cv2.minAreaRect(contour)
+    rect: tuple = cv2.minAreaRect(contour)
     w, h = rect[1]
     if w == 0 or h == 0:
         return "其他"
     aspect: float = max(w, h) / (min(w, h) + 1e-9)
     fill_ratio: float = area / (w * h + 1e-9)
-    # 外接圆半径 / 近似内切圆半径（用短边一半）
     _, r_outer = cv2.minEnclosingCircle(contour)
     r_inner: float = min(w, h) / 2.0
     concentric_ratio: float = r_outer / (r_inner + 1e-9)
-
     is_circle: bool = (circularity > 0.85 and fill_ratio > 0.75
                        and concentric_ratio < 1.15 and aspect < 1.3)
     if is_circle:
@@ -573,119 +603,227 @@ def classify_circle_or_ellipse(contour: np.ndarray, area: float, peri: float) ->
     return "其他"
 
 
-def classify_shape(points: np.ndarray) -> str:
-    """对一条闭合笔画（(N,2) 的 (x,y) 点序列）做形状分类。
+# ============================ 尺寸换算与详情生成 ============================
 
-    与旧版的区别：这里吃的是拆分后的单个图形轮廓，因此重叠图形
-    也能各自独立判断，而不是被当成一个整体的外轮廓。"""
+def fmt_len(px: float, scale: Optional[float]) -> str:
+    return f"{px / scale:.2f} cm" if scale else f"{px:.0f} px"
+
+
+def fmt_area(px2: float, scale: Optional[float]) -> str:
+    return f"{px2 / (scale * scale):.2f} cm²" if scale else f"{px2:.0f} px²"
+
+
+def fmt_len_list(values: list[float], scale: Optional[float]) -> str:
+    return " / ".join(fmt_len(v, scale) for v in values)
+
+
+def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
+    """对一条闭合笔画做识别：返回图形类别、细分特性与尺寸信息。
+
+    points: (N,2) 的 (x,y) 有序轮廓点；scale: 每厘米对应的像素数（None 表示
+    未标定比例尺，尺寸以像素为单位输出）。"""
     contour: np.ndarray = points.reshape(-1, 1, 2).astype(np.int32)
     area: float = abs(cv2.contourArea(contour))
-    if area < 1:
-        return "其他"
     peri: float = cv2.arcLength(contour, True)
     hull: np.ndarray = cv2.convexHull(contour)
     hull_area: float = abs(cv2.contourArea(hull)) + 1e-9
     solidity: float = area / hull_area
     circularity: float = 4 * np.pi * area / (peri * peri + 1e-9)
 
-    # 1) 圆 / 椭圆：凸、接近正圆
+    def result(name: str, group: str, lines: list[str]) -> dict:
+        return dict(name=name, group=group, lines=lines, contour=points)
+
+    # 1) 圆 / 椭圆
     if solidity > 0.92 and circularity > 0.80:
         name: str = classify_circle_or_ellipse(contour, area, peri)
-        if name != "其他":
-            return name
+        if name == "圆形":
+            moments = cv2.moments(contour)
+            if moments["m00"] > 0:
+                c = np.array([moments["m10"] / moments["m00"],
+                              moments["m01"] / moments["m00"]], float)
+            else:
+                c = np.array(cv2.minEnclosingCircle(contour)[0], float)
+            r: float = float(np.linalg.norm(
+                contour.reshape(-1, 2) - c, axis=1).mean())
+            return result("圆形", "圆形", [
+                f"半径 {fmt_len(r, scale)}",
+                f"直径 {fmt_len(2 * r, scale)}",
+                f"周长 {fmt_len(2 * math.pi * r, scale)}",
+                f"面积 {fmt_area(math.pi * r * r, scale)}",
+            ])
+        if name == "椭圆":
+            if len(contour) >= 5:
+                (_, (ma, mi), _) = cv2.fitEllipse(contour)
+                a, b = max(ma, mi) / 2.0, min(ma, mi) / 2.0
+            else:
+                rect = cv2.minAreaRect(contour)
+                a, b = max(rect[1]) / 2.0, min(rect[1]) / 2.0
+            p_ellipse: float = math.pi * (3 * (a + b) - math.sqrt(
+                (3 * a + b) * (a + 3 * b)))
+            return result("椭圆", "椭圆", [
+                f"长半轴 {fmt_len(a, scale)}，短半轴 {fmt_len(b, scale)}",
+                f"长轴 {fmt_len(2 * a, scale)}，短轴 {fmt_len(2 * b, scale)}",
+                f"周长≈ {fmt_len(p_ellipse, scale)}",
+                f"面积 {fmt_area(math.pi * a * b, scale)}",
+            ])
 
-    # 2) 扇形：两条半径夹一段弧
+    # 2) 扇形
     if solidity > 0.90:
-        sector: Optional[str] = detect_sector(contour, peri)
+        sector = detect_sector(contour)
         if sector:
-            return sector
+            r = float(sector["radius"])
+            theta = float(sector["angle"])
+            arc_len: float = max(peri - 2 * r, 0.0)
+            return result("扇形", "扇形", [
+                f"半径 {fmt_len(r, scale)}",
+                f"圆心角 {theta:.1f}°",
+                f"弧长≈ {fmt_len(arc_len, scale)}（周长减去两条半径）",
+                f"周长 {fmt_len(peri, scale)}",
+                f"面积 {fmt_area(area, scale)}",
+            ])
 
-    # 3) 明显凹陷又不是扇形的，不在本脚本识别的图形范围内
+    # 3) 明显凹陷且不是扇形 → 其他
     if solidity < 0.85:
-        return "其他"
+        return result("其他", "其他", [
+            f"周长 {fmt_len(peri, scale)}",
+            f"面积 {fmt_area(area, scale)}",
+        ])
 
-    # 4) 多边形：按顶点数细分
+    # 4) 多边形：按顶点数细分，n<8 报 n 边形
     hull_peri: float = cv2.arcLength(hull, True)
     approx: np.ndarray = cv2.approxPolyDP(hull, 0.015 * hull_peri, True)
     approx = merge_close_vertices(approx, threshold=max(3.0, hull_peri * 0.005))
-    vertices: int = len(approx)
-    if vertices == 3:
-        return classify_triangle(approx)
-    if vertices == 4:
-        return classify_quadrilateral(approx)
-    if vertices == 5:
-        return "五边形"
-    if vertices == 6:
-        return "六边形"
-    if vertices == 7:
-        return "七边形"
-    if vertices == 8:
-        return "八边形"
-    return classify_circle_or_ellipse(hull, area, peri)
+    verts: np.ndarray = approx.reshape(-1, 2).astype(np.float32)
+    n_vertices: int = len(verts)
+    sides: list[float] = side_lengths(verts)
+
+    if n_vertices == 3:
+        angles: list[float] = interior_angles(verts)
+        traits: list[str] = triangle_traits(sides, angles)
+        name = "".join(traits) + "三角形"
+        return result(name, "三角形", [
+            f"边长 {fmt_len_list(sides, scale)}",
+            f"内角 {' / '.join(f'{a:.1f}°' for a in angles)}",
+            f"特性 {TRIANGLE_TRAITS.get(traits[-1], '')}"
+            if len(traits) == 1 else
+            f"特性 {'；'.join(TRIANGLE_TRAITS[t] for t in traits)}",
+            f"周长 {fmt_len(peri, scale)}",
+            f"面积 {fmt_area(area, scale)}",
+        ])
+
+    if n_vertices == 4:
+        name = classify_quadrilateral(verts)
+        angles = interior_angles(verts)
+        return result(name, "四边形", [
+            f"边长 {fmt_len_list(sides, scale)}",
+            f"内角 {' / '.join(f'{a:.1f}°' for a in angles)}",
+            f"特性 {QUAD_TRAITS.get(name, '')}",
+            f"周长 {fmt_len(peri, scale)}",
+            f"面积 {fmt_area(area, scale)}",
+        ])
+
+    if 5 <= n_vertices <= 7:
+        name = ["", "", "", "三角形", "四边形", "五边形", "六边形", "七边形"][n_vertices]
+        angles = interior_angles(verts)
+        return result(name, "多边形", [
+            f"边数 {n_vertices}",
+            f"边长 {fmt_len_list(sides, scale)}",
+            f"内角和 {sum(angles):.1f}°",
+            f"周长 {fmt_len(peri, scale)}",
+            f"面积 {fmt_area(area, scale)}",
+        ])
+
+    return result("其他", "其他", [
+        f"周长 {fmt_len(peri, scale)}",
+        f"面积 {fmt_area(area, scale)}",
+    ])
 
 
 # ============================ 可视化 ============================
 
-SHAPE_COLORS = {
-    # 三角形（暖色系）
-    "等边三角形": (0, 165, 255),
-    "等腰三角形": (0, 255, 255),
-    "直角三角形": (0, 255, 128),
-    "钝角三角形": (0, 200, 200),
-    "锐角三角形": (0, 220, 220),
-    # 平行四边形类
-    "正方形": (0, 255, 0),
-    "矩形": (0, 200, 0),
-    "菱形": (255, 0, 255),
-    "平行四边形": (255, 200, 0),
-    # 梯形（青蓝色系）
-    "直角梯形": (0, 200, 255),
-    "等腰梯形": (0, 150, 255),
-    "普通梯形": (0, 220, 220),
-    "四边形": (0, 150, 150),
-    # 多边形
-    "五边形": (255, 100, 0),
-    "六边形": (100, 0, 255),
-    "七边形": (200, 0, 150),
-    # 曲线类
-    "圆形": (0, 0, 255),
-    "椭圆": (255, 0, 100),
+GROUP_COLORS: dict[str, tuple[int, int, int]] = {
+    "三角形": (0, 0, 255),
+    "四边形": (0, 160, 0),
+    "圆形": (255, 0, 0),
+    "椭圆": (255, 0, 200),
     "扇形": (0, 140, 255),
-    "其他": (128, 128, 128),
+    "多边形": (200, 90, 0),
+    "其他": (120, 120, 120),
 }
 
 
-def draw_stats_panel(img: np.ndarray, stats: dict[str, int], font: ImageFont) -> np.ndarray:
-    """在右上角叠加半透明统计信息面板。"""
-    h, w = img.shape[:2]
-    panel_w = 200
-    line_h = 26
-    panel_h = 36 + (len(stats) + 1) * line_h
-    x0, y0 = w - panel_w - 10, 10
-    overlay = img.copy()
-    cv2.rectangle(overlay, (x0, y0), (x0 + panel_w,
-                  y0 + panel_h), (0, 0, 0), -1)
-    cv2.addWeighted(overlay, 0.55, img, 0.45, 0, img)
-    img = put_chinese_text(img, "识别统计", (x0 + 12, y0 + 6),
-                           font, color=(255, 255, 255))
-    total = 0
-    for i, (k, v) in enumerate(stats.items()):
-        total += v
-        color = SHAPE_COLORS.get(k, (255, 255, 255))
-        img = put_chinese_text(
-            img, f"{k}: {v}", (x0 + 12, y0 + 32 + i * line_h), font, color=color)
-    img = put_chinese_text(
-        img, f"总计: {total}", (x0 + 12, y0 + panel_h - line_h), font, color=(0, 255, 255))
-    return img
+def wrap_text(text: str, font: ImageFont, max_width: int) -> list[str]:
+    """按像素宽度折行（中英文混排）。"""
+    lines: list[str] = []
+    current: str = ""
+    for ch in text:
+        if font.getlength(current + ch) > max_width and current:
+            lines.append(current)
+            current = ch
+        else:
+            current += ch
+    if current:
+        lines.append(current)
+    return lines
+
+
+def build_result_canvas(img: np.ndarray, results: list[dict],
+                        font: ImageFont, small_font: ImageFont,
+                        scale: Optional[float]) -> np.ndarray:
+    """左侧标注图形，右侧生成尺寸详情面板。"""
+    canvas: np.ndarray = img.copy()
+    for i, res in enumerate(results):
+        color: tuple[int, int, int] = GROUP_COLORS.get(res["group"], (0, 255, 0))
+        pts: np.ndarray = res["contour"].reshape(-1, 1, 2)
+        cv2.polylines(canvas, [pts], True, color, 2)
+        x, y, bw, bh = cv2.boundingRect(pts)
+        label: str = f"{i + 1}. {res['name']}"
+        canvas = put_chinese_text(canvas, label, (x, max(y - 26, 18)), font,
+                                  color=color, bg_color=(255, 255, 255))
+
+    # 右侧详情面板
+    panel_w: int = 430
+    line_h: int = 24
+    pad: int = 14
+    entries: list[tuple[str, str, list[str]]] = []
+    for i, res in enumerate(results):
+        for j, line in enumerate(res["lines"]):
+            entries.append((res["name"] if j == 0 else "",
+                            res["group"], [line]))
+
+    body: list[tuple[str, tuple[int, int, int], int]] = []
+    body.append((f"识别结果（比例尺：{'1 cm = %.1f px' % scale if scale else '未标定，尺寸为像素'}）",
+                 (30, 30, 30), pad))
+    for i, res in enumerate(results):
+        color = GROUP_COLORS.get(res["group"], (0, 0, 0))
+        body.append((f"{i + 1}. {res['name']}", color, 6))
+        for line in res["lines"]:
+            for piece in wrap_text("· " + line, small_font, panel_w - 2 * pad - 12):
+                body.append((piece, (60, 60, 60), 4))
+
+    need_h: int = pad + sum(line_h + extra for _, _, extra in body) + pad
+    canvas_h: int = max(img.shape[0], need_h)
+    canvas_w: int = img.shape[1] + panel_w
+    out: np.ndarray = np.full((canvas_h, canvas_w, 3), 255, np.uint8)
+    out[:img.shape[0], :img.shape[1]] = canvas
+
+    y: int = pad
+    for text, color, extra in body:
+        use_font: ImageFont = font if extra >= 6 else small_font
+        out = put_chinese_text(out, text, (img.shape[1] + pad, y), use_font,
+                               color=color)
+        y += line_h + extra
+    return out
 
 
 # ============================ 主识别流程 ============================
 
 def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
-                     ) -> list[list[tuple[int, int]]]:
-    """识别流程：笔迹二值化 → 细化 → 拆笔画链 → 按方向连续性重新组装成
-    完整闭合笔画。重叠处交叉的线条会在交叉点被正确分流，因此每个图形
-    都能独立得到自己的轮廓。"""
+                     ) -> list[np.ndarray]:
+    """笔迹二值化 → 细化 → 拆笔画链 → 按方向连续性还原成完整闭合笔画。
+
+    重叠处交叉的线条会在交叉点被正确分流，因此每个图形都能独立得到
+    自己的轮廓，而不是被当成一个整体的外轮廓。"""
     h, w = img.shape[:2]
     img_area: float = float(h * w)
     binary: np.ndarray = binarize_strokes(img, img_area)
@@ -698,7 +836,7 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     loops: list[list[tuple[int, int]]] = trace_strokes(chains, pairing)
 
     min_area: float = img_area * min_area_ratio
-    result: list[list[tuple[int, int]]] = []
+    result: list[np.ndarray] = []
     for pts in loops:
         contour = np.array([[p[1], p[0]] for p in pts], np.int32).reshape(-1, 1, 2)
         area: float = abs(cv2.contourArea(contour))
@@ -707,8 +845,28 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
         peri: float = cv2.arcLength(contour, True)
         if peri > 0 and area / (peri * peri) < 1e-4:
             continue  # 极端狭长的细条
-        result.append(pts)
+        result.append(contour.reshape(-1, 2))
     return result
+
+
+def print_report(results: list[dict], scale: Optional[float]) -> None:
+    print("--- 识别结果 ---")
+    if scale:
+        print(f"比例尺：1 cm = {scale:.1f} px")
+    else:
+        print("比例尺：未标定（尺寸以像素为单位）")
+    for i, res in enumerate(results):
+        print(f"{i + 1}. {res['name']}")
+        for line in res["lines"]:
+            print(f"     {line}")
+    counts: dict[str, int] = {}
+    for res in results:
+        counts[res["name"]] = counts.get(res["name"], 0) + 1
+    print("--- 统计 ---")
+    for k, v in counts.items():
+        print(f"{k}: {v} 个")
+    print(f"总计: {len(results)} 个")
+    print("--------------")
 
 
 def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
@@ -718,44 +876,22 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
     if img is None:
         print(f"错误：无法读取图像文件 '{image_path}'")
         return
-    output_img = img.copy()
-    font = get_chinese_font(size=22)
-    small_font = get_chinese_font(size=18)
+    font: ImageFont = get_chinese_font(size=22)
+    small_font: ImageFont = get_chinese_font(size=18)
 
-    # 2. 拆分笔画，得到每个图形自己的闭合轮廓
+    # 2. 尚未标定比例尺，尺寸先以像素为单位输出
+    scale: Optional[float] = None
+
+    # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
     loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
+    results: list[dict] = [analyze_shape(pts, scale) for pts in loops]
 
-    stats: dict[str, int] = {}
-    for pts in loops:
-        points: np.ndarray = np.array([[p[1], p[0]] for p in pts], np.int32)
-        shape_name: str = classify_shape(points)
-        if shape_name == "其他":
-            continue  # 不属于可识别图形，不输出
-        stats[shape_name] = stats.get(shape_name, 0) + 1
+    # 4. 控制台输出详情
+    print_report(results, scale)
 
-        # 3. 绘制轮廓与标签
-        color: tuple[int, int, int] = SHAPE_COLORS.get(shape_name, (0, 255, 0))
-        cv2.polylines(output_img, [points.reshape(-1, 1, 2)], True, color, 2)
-        x, y, bw, bh = cv2.boundingRect(points.reshape(-1, 1, 2))
-        ty: int = max(y - 26, 18)
-        output_img = put_chinese_text(
-            output_img, shape_name, (x, ty), font,
-            color=color, bg_color=(255, 255, 255)
-        )
+    # 5. 生成标注图（左侧标注 + 右侧尺寸面板）
+    output_img: np.ndarray = build_result_canvas(img, results, font, small_font, scale)
 
-    # 4. 叠加统计面板
-    output_img: np.ndarray = draw_stats_panel(output_img, stats, small_font)
-
-    # 5. 打印统计
-    print("--- 识别统计结果 ---")
-    total = 0
-    for k, v in stats.items():
-        print(f"{k}: {v} 个")
-        total += v
-    print(f"总计: {total} 个")
-    print("--------------------")
-
-    # 6. 保存 / 显示
     if save:
         base, ext = os.path.splitext(image_path)
         out_path = f"{base}_result{ext}"
@@ -777,7 +913,7 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="几何形状识别（支持相互重叠的图形）")
+    parser = argparse.ArgumentParser(description="几何图形识别（支持相互重叠的图形）")
     parser.add_argument("image", nargs="?", default="test.png", help="输入图像路径")
     parser.add_argument("--save", action="store_true", help="保存结果图像")
     parser.add_argument("--min-area-ratio", type=float, default=0.001,

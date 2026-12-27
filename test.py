@@ -889,8 +889,8 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
         if area < min_area:
             continue  # 交叉点残留的小环、笔尖回勾等噪声
         peri: float = cv2.arcLength(contour, True)
-        if peri > 0 and area / (peri * peri) < 1e-4:
-            continue  # 极端狭长的细条
+        if peri > 0 and area / (peri * peri) < 0.004:
+            continue  # 极端狭长的细条（两条笔画交叉挤压出的缝隙）
         result.append(contour.reshape(-1, 2))
     return result
 

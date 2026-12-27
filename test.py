@@ -249,7 +249,7 @@ def build_stroke_graph(skel: np.ndarray) -> tuple[list[dict], list[dict]]:
 
 
 def attach_chain_ends(chains: list[dict], nodes: list[dict],
-                      radius: float = 8.0) -> None:
+                      radius: float = 11.0) -> None:
     """把每条链的两个端点登记到最近的交叉点节点（超出半径视为自由端）。"""
     for ch in chains:
         ends: list[tuple[Optional[int], float]] = []
@@ -295,6 +295,23 @@ def drop_duplicate_chains(chains: list[dict], tol: float = 6.5,
         if not duplicated:
             kept.append(i)
     return [chains[i] for i in kept]
+
+
+def drop_spur_chains(chains: list[dict], max_len: float = 20.0) -> list[dict]:
+    """去掉挂在交叉点上的短须（笔锋冲出拐角留下的小尾巴、骨架毛刺）。
+
+    短须的方向常常正好对着某条主笔画，会在配对时把「该接哪条链」的决定抢走，
+    让主轮廓在拐角处断开；它的自由端还会被跨间隙桥接拉成穿越图形内部的弦。
+    两头都落在交叉点上的短链是真正的连接件，保留。"""
+    kept: list[dict] = []
+    for ch in chains:
+        poly = np.array([[p[1], p[0]] for p in ch["poly"]], float)
+        length: float = float(np.linalg.norm(np.diff(poly, axis=0), axis=1).sum())
+        free: int = sum(1 for end in ch["ends"] if end[0] is None)
+        if not ch["closed"] and length < max_len and free >= 1:
+            continue
+        kept.append(ch)
+    return kept
 
 
 def pair_chain_ends(nodes: list[dict], chains: list[dict],
@@ -371,8 +388,13 @@ def pair_chain_ends(nodes: list[dict], chains: list[dict],
     return pairing
 
 
-def trace_strokes(chains: list[dict], pairing: dict) -> list[list[tuple[int, int]]]:
-    """按配对关系把链串成完整笔画，返回每笔画的有序像素序列。"""
+def trace_strokes(chains: list[dict], pairing: dict,
+                  close_tol: float = 36.0) -> list[list[tuple[int, int]]]:
+    """按配对关系把链串成完整笔画，返回每笔画的有序像素序列。
+
+    只有首尾真正接上的轨迹才算闭合图形：手绘漏笔、配对失败都会留下走不到
+    起点的开口轨迹，把这种开口轨迹当成闭合轮廓会用一条弦横穿图形，凭空造出
+    三角形、扇形一类的假图形。"""
     used: set[int] = set()
     loops: list[list[tuple[int, int]]] = []
     # 自身就是闭环的链（不与任何图形相交的独立轮廓）
@@ -397,10 +419,12 @@ def trace_strokes(chains: list[dict], pairing: dict) -> list[list[tuple[int, int
                 if nxt is None or nxt[0] in walked:
                     break
                 cur, end = nxt
-                if cur == ci:
-                    break
             used.update(walked)
-            if len(pts) >= 8:
+            if len(pts) < 8:
+                continue
+            gap: float = float(np.hypot(pts[0][1] - pts[-1][1],
+                                        pts[0][0] - pts[-1][0]))
+            if gap <= close_tol:
                 loops.append(pts)
     return loops
 
@@ -1004,6 +1028,7 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     attach_chain_ends(chains, nodes)
     chains = drop_duplicate_chains(chains)
     attach_chain_ends(chains, nodes)
+    chains = drop_spur_chains(chains)
     pairing: dict = pair_chain_ends(nodes, chains)
     loops: list[list[tuple[int, int]]] = trace_strokes(chains, pairing)
 

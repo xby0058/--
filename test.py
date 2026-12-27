@@ -626,6 +626,10 @@ def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
     all_sides_equal: bool = (max_e - min_e) / (min_e + 1e-9) < 0.15
     opposite_equal: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.18
                             and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.18)
+    # 平行四边形的对边必须基本等长：照片的平行容差放到 25° 后，直角梯形那条斜腰
+    # 只差二十来度也会被当成平行，靠对边长度把两者分开
+    opposite_close: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.25
+                            and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.25)
 
     def is_parallel(a: int, b: int, c: int, d: int) -> bool:
         ang: float = angle_between(pts[b] - pts[a], pts[d] - pts[c])
@@ -640,7 +644,7 @@ def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
         return "长方形"
     if all_sides_equal and not has_right_angle:
         return "菱形"
-    if p01_23 and p12_30:
+    if p01_23 and p12_30 and opposite_close:
         return "平行四边形"
     if p01_23 or p12_30:
         right_count: int = sum(1 for a in angles if abs(a - 90) < right_tol)
@@ -2162,6 +2166,42 @@ def _saturated_color_mask(lab: np.ndarray) -> np.ndarray:
                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
 
+def _solid_blob_shapes(gray: np.ndarray, min_ratio: float
+                       ) -> list[np.ndarray]:
+    """白底上的实心深色图形（涂黑、印刷剪影）直接按连通域取外轮廓。
+
+    这类图两条现有管线都看不见：笔迹管线专门把成片的深色当桌面阴影剔掉，照片
+    管线找的是「比背景亮或更鲜艳」的像素，而实心图形又暗又不鲜艳。所以单独判
+    一次：背景明显亮、前景成片暗的极值双峰图，就逐个取深色连通域的外轮廓。
+
+    只收「实心」的块：外轮廓围出的面积里九成以上都是深色像素才算，空心描边的
+    图形（连线图、手绘圆）体积占比很低，仍归笔迹管线量中线。"""
+    bright: float = float((gray > 200).mean())
+    dark: float = float((gray < 80).mean())
+    if bright < 0.5 or not 0.005 < dark < 0.35:
+        return []
+    mask: np.ndarray = (gray < 110).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    area_img: float = float(gray.size)
+    shapes: list[np.ndarray] = []
+    for i in range(1, num):
+        if stats[i, cv2.CC_STAT_AREA] < area_img * max(0.001, min_ratio):
+            continue
+        comp: np.ndarray = (labels == i).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            continue
+        contour: np.ndarray = max(contours, key=cv2.contourArea)
+        enclosed: float = abs(cv2.contourArea(contour)) + 1e-9
+        if stats[i, cv2.CC_STAT_AREA] < 0.90 * enclosed:
+            continue  # 空心的描边环，交给笔迹管线
+        shapes.append(_smooth_contour(contour))
+    return shapes
+
+
 def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                       ) -> list[np.ndarray]:
     """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
@@ -2191,6 +2231,12 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         if extra:
             shapes = drop_duplicate_loops(shapes + extra, iou=0.6)
     shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
+    if not shapes:
+        # 白底实心深色图形（涂黑的三角形、圆）：前景掩码什么都分不出来。这种
+        # 图是干净的图样，没有照片噪点要压，用调用方给的最小面积而不是照片下限
+        shapes = [c / scale for c in
+                  _solid_blob_shapes(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY),
+                                     min_area_ratio)]
     if not shapes:
         # 亮度和彩度都分不开（白面板贴白墙、透明玻璃球）时，改用边缘围出的区域
         shapes = [c / scale for c in _edge_closed_shapes(small, grad, min_ratio)]
@@ -2266,7 +2312,8 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
             abs(cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)))
             > img_area * 0.06 for pts in photo_loops)
     if mode == "photo" or (mode == "auto"
-                           and (photo_is_photo or not stroke_results)):
+                           and (photo_is_photo or not stroke_results
+                                or len(photo_results) >= 2 * len(stroke_results))):
         results = photo_results
     else:
         results = stroke_results

@@ -654,8 +654,18 @@ def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
         right_count: int = sum(1 for a in angles if abs(a - 90) < right_tol)
         if right_count >= 2:
             return "直角梯形"
+        # 照片倾斜会让直角梯形的两个底角变成 74°/106°（一对互补角 ≈ 180°），
+        # 不再落在 ±10° 的直角容差里。等腰梯形的两组对角也互补（如 68+112=180），
+        # 但它的两条腰等长。靠「腰长比」区分：
+        #   - 腰长接近（0.85~1.18）+ 互补对角 → 等腰梯形
+        #   - 腰长悬殊 + 互补角对 → 被拍歪的直角梯形
         leg_ratio: float = (e1 / (e3 + 1e-9)) if p01_23 else (e0 / (e2 + 1e-9))
-        if 0.9 < leg_ratio < 1.1:
+        comp_pairs: list[bool] = [
+            abs(angles[i] + angles[(i + 1) % 4] - 180.0) < 12.0 for i in range(4)]
+        is_isosceles: bool = 0.85 < leg_ratio < 1.18
+        if sum(comp_pairs) >= 2 and not is_isosceles:
+            return "直角梯形"
+        if is_isosceles:
             return "等腰梯形"
         return "普通梯形"
     return "四边形"

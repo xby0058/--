@@ -1522,6 +1522,52 @@ def _photo_foreground(small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return mask, lab
 
 
+def _drop_glare_lobe(mask: np.ndarray, lab: np.ndarray,
+                     grad: np.ndarray) -> np.ndarray:
+    """按物体自身的彩度建前景模型，去掉连在物体边上的「灰白反光块」。
+
+    台面是一块上过漆的板子，对面光会照出一大片灰白反光；反光块和物体
+    一样亮甚至更亮，亮度和彩度都分不开它，于是被并进物体轮廓，把方形
+    盖子判成五边形。物体本身是鲜艳的（彩度 37 而反光只有 6），所以用
+    物体内核的彩度当中位数作模型：彩度远低于它的像素不算物体。白色、
+    灰色物体（白盘、白开关）内核彩度本来就低，直接跳过。
+
+    但「彩度低」也可能是物体的另一半（八边形盒子的米色外沿就是浅色），
+    所以再加一条：只有这块低彩度区域的**外边界没有真实边缘**（只是反光
+    的柔和过渡，梯度远低于物体边界的梯度）时才去掉它。"""
+    core: np.ndarray = cv2.erode(
+        (mask > 0).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+    if core.sum() < 100:
+        return mask
+    chroma: np.ndarray = np.sqrt((lab[:, :, 1] - 128.0) ** 2
+                                 + (lab[:, :, 2] - 128.0) ** 2)
+    core_chroma: float = float(np.median(chroma[core > 0]))
+    if core_chroma < 20.0:
+        return mask  # 物体本身是白的/灰的，谈不上「反光比物体淡」
+    loose: np.ndarray = (mask > 0) & (chroma < 0.40 * core_chroma)
+    ratio: float = float(loose.sum()) / max(1.0, float((mask > 0).sum()))
+    if not 0.05 < ratio < 0.5:
+        return mask
+    kept: np.ndarray = (mask > 0) & ~loose
+    if kept.sum() < 100:
+        return mask
+    ring_kernel: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    outside: np.ndarray = (cv2.dilate(mask, ring_kernel) > 0) & (mask == 0)
+    near_loose: np.ndarray = outside & (cv2.dilate(loose.astype(np.uint8),
+                                                   ring_kernel) > 0)
+    near_kept: np.ndarray = outside & (cv2.dilate(kept.astype(np.uint8),
+                                                  ring_kernel) > 0)
+    if not near_loose.any() or not near_kept.any():
+        return mask
+    loose_edge: float = float(grad[near_loose].mean())
+    kept_edge: float = float(grad[near_kept].mean())
+    if loose_edge > 0.55 * kept_edge:
+        return mask  # 低彩度那块自己也有真实边界，是物体的另一半
+    trimmed: np.ndarray = np.where(kept, 255, 0).astype(np.uint8)
+    return _fill_mask_holes(_keep_main_part(trimmed, mask))
+
+
 def _prune_thin_parts(mask: np.ndarray, max_radius: int = 5) -> np.ndarray:
     """剪掉细长突起：吊线、引线、笔尖这类东西会把轮廓拉成畸形。"""
     area: float = float((mask > 0).sum())
@@ -1744,6 +1790,7 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         comp = _prune_thin_parts(comp)
         erode_px: int = int(np.clip(0.025 * min(bw, bh), 3, 9))
         comp = _refine_with_grabcut(small, comp, erode_px=erode_px)
+        comp = _drop_glare_lobe(comp, lab, grad)
         comp = _cut_weak_boundary(comp, grad)
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_NONE)

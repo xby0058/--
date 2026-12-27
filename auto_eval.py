@@ -9,6 +9,7 @@
     python3 auto_eval.py -n 40 -s 3     # 40 张，固定随机种子 3（可复现同一套题）
     python3 auto_eval.py --score-only   # 复用已有图片与真值，只重跑识别和评分
     python3 auto_eval.py -v             # 同时打印每张图的识别日志
+    python3 auto_eval.py -j 1           # 串行跑（默认按 CPU 核数开多进程）
 
 不给 -s 时用随机种子，实际用的种子会打印出来、也写进真值文件和报告里，想复现
 同一套题照抄 `-s <种子>` 即可。
@@ -28,6 +29,7 @@ import random
 import re
 import sys
 import contextlib
+import concurrent.futures
 import io
 
 import cv2
@@ -249,8 +251,11 @@ def _image_files() -> list[str]:
     return [os.path.join(DIR, n) for n in names]
 
 
-def run_detect(path: str, mode: str, verbose: bool) -> list[dict]:
-    """对一张图跑一遍识别，结果图存成 <名字>_result.png，日志存成 <名字>_log.txt。"""
+def _detect_capture(path: str, mode: str) -> tuple[list[dict], str]:
+    """跑一张图的识别，结果图存成 <名字>_result.png，日志存成 <名字>_log.txt。
+
+    只做计算和落盘、不打印：识别过程的 print 由 redirect_stdout 收进日志，
+    并发时由主进程按顺序打印，输出顺序才和串行一致。"""
     buffer: io.StringIO = io.StringIO()
     with contextlib.redirect_stdout(buffer):
         results: list[dict] = tool.detect_shapes(path, save=True, show=False,
@@ -259,17 +264,68 @@ def run_detect(path: str, mode: str, verbose: bool) -> list[dict]:
     base: str = os.path.splitext(path)[0]
     with open(base + "_log.txt", "w", encoding="utf-8") as f:
         f.write(log)
+    return results or [], log
+
+
+def _detect_one(task: tuple[str, str]) -> tuple[list[dict], str]:
+    """进程池的入口：参数只能是一个可 pickle 的元组。"""
+    path, mode = task
+    return _detect_capture(path, mode)
+
+
+def _init_worker() -> None:
+    """子进程里把 OpenCV 自身的线程关掉。
+
+    实测单张图开满 OpenCV 线程和只开 1 个差不多（20 张 9.7s vs 10.4s），单张图
+    太小、拆不开；并行度全交给进程池，免得 12 进程 × 12 线程互相抢核。"""
+    cv2.setNumThreads(1)
+
+
+def _print_log(path: str, log: str) -> None:
+    print(f"\n--- {os.path.basename(path)} 识别日志 ---")
+    print(log.strip())
+
+
+def run_detect(path: str, mode: str, verbose: bool) -> list[dict]:
+    """对一张图跑一遍识别，结果图存成 <名字>_result.png，日志存成 <名字>_log.txt。"""
+    results, log = _detect_capture(path, mode)
     if verbose:
-        print(f"\n--- {os.path.basename(path)} 识别日志 ---")
-        print(log.strip())
-    return results or []
+        _print_log(path, log)
+    return results
 
 
-def run_all(paths: list[str], mode: str, verbose: bool) -> dict[str, list[dict]]:
-    """逐张跑识别，返回 {文件名: 识别结果}。"""
+def _default_jobs() -> int:
+    """默认并发度：可用的 CPU 数（受亲和性限制时按实际能用的算）。
+
+    瓶颈是单张图的识别（OpenCV + 纯 Python 几何判断，CPU 密集），线程会被 GIL
+    串起来，所以用进程池。实测 40 张图上并发度到 6 之后墙钟不再下降（这台机
+    6 物理核 + 超线程，再往上只是摊到 I/O 等待），这里就取可用 CPU 数，多的
+    进程空转也不会更慢。"""
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except AttributeError:      # Windows 没有 sched_getaffinity
+        return max(1, os.cpu_count() or 1)
+
+
+def run_all(paths: list[str], mode: str, verbose: bool,
+            jobs: int = 1) -> dict[str, list[dict]]:
+    """跑识别，返回 {文件名: 识别结果}。jobs > 1 时用进程池并发。
+
+    结果按 paths 顺序收集、日志也按顺序打印，所以并发与否输出完全一致。"""
     found: dict[str, list[dict]] = {}
-    for path in paths:
-        found[os.path.basename(path)] = run_detect(path, mode, verbose)
+    jobs = min(max(jobs, 1), len(paths)) if paths else 1
+    if jobs == 1:
+        for path in paths:
+            found[os.path.basename(path)] = run_detect(path, mode, verbose)
+        return found
+    tasks: list[tuple[str, str]] = [(path, mode) for path in paths]
+    with concurrent.futures.ProcessPoolExecutor(
+            max_workers=jobs, initializer=_init_worker) as pool:
+        # map 按提交顺序产出，日志顺序和串行时一模一样
+        for path, (results, log) in zip(paths, pool.map(_detect_one, tasks)):
+            if verbose:
+                _print_log(path, log)
+            found[os.path.basename(path)] = results
     return found
 
 
@@ -394,7 +450,8 @@ def report(rows: list[tuple[str, int, float, list[dict]]], mode: str,
     return average
 
 
-def evaluate(mode: str = "stroke", verbose: bool = False) -> float:
+def evaluate(mode: str = "stroke", verbose: bool = False,
+             jobs: int = 1) -> float:
     """跑一整套：逐张识别 + 评分 + 报告，返回平均分。"""
     gt_path: str = os.path.join(DIR, "ground_truth.json")
     if not os.path.exists(gt_path):
@@ -404,7 +461,7 @@ def evaluate(mode: str = "stroke", verbose: bool = False) -> float:
     paths: list[str] = _image_files()
     if not paths:
         sys.exit("autotest 下没有图片，先跑一次生成（去掉 --score-only）")
-    found: dict[str, list[dict]] = run_all(paths, mode, verbose)
+    found: dict[str, list[dict]] = run_all(paths, mode, verbose, jobs)
     rows: list[tuple[str, int, float, list[dict]]] = []
     for image in truth["images"]:
         file_name: str = image["file"]
@@ -427,6 +484,8 @@ if __name__ == "__main__":
     parser.add_argument("-m", "--mode", choices=("stroke", "photo", "auto"),
                         default="stroke", help="识别模式（默认 stroke：合成图是描边图形）")
     parser.add_argument("-v", "--verbose", action="store_true", help="打印每张图的识别日志")
+    parser.add_argument("-j", "--jobs", type=int, default=_default_jobs(),
+                        help="并发进程数（默认按 CPU 核数；1 表示串行）")
     args = parser.parse_args()
 
     if not args.score_only:
@@ -434,6 +493,6 @@ if __name__ == "__main__":
         seed: int = (args.seed if args.seed is not None
                      else random.randrange(1, 10 ** 9))
         generate(args.count, seed)
-    evaluate(args.mode, args.verbose)
+    evaluate(args.mode, args.verbose, args.jobs)
 
 

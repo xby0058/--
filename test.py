@@ -769,9 +769,13 @@ def fmt_len_list(values: list[float], scale: Optional[float]) -> str:
     return " / ".join(fmt_len(v, scale) for v in values)
 
 
-def prune_collinear(verts: np.ndarray, angle_tol: float = 162.0) -> np.ndarray:
-    """去掉近共线的顶点：手绘的直边有起伏，拟合会在一条边上多切出顶点，
-    顶点数一多就会把三角形当成四边形、把五边形当成六边形。"""
+def prune_collinear(verts: np.ndarray, angle_tol: float = 162.0,
+                    area_tol: float = 0.03) -> np.ndarray:
+    """去掉多余的顶点：近共线的顶点，以及「删掉后围成面积几乎不变」的顶点。
+
+    手绘的直边有起伏，拟合会在同一条边上多切出顶点，顶点数一多就会把三角形
+    当成四边形、把五边形当成六边形；两个图形在一点相切时，切点附近还会挤出
+    几个像素的小尖角，造出一条几十像素的「短边」，让边长比失真。"""
     pts: list[np.ndarray] = [np.asarray(v, float) for v in verts]
     while len(pts) > 3:
         n: int = len(pts)
@@ -781,23 +785,47 @@ def prune_collinear(verts: np.ndarray, angle_tol: float = 162.0) -> np.ndarray:
             v2: np.ndarray = pts[(i - 1) % n] - pts[i]
             angles.append(angle_between(v1, v2))
         i_max: int = int(np.argmax(angles))
-        if angles[i_max] < angle_tol:
+        if angles[i_max] >= angle_tol:
+            del pts[i_max]
+            continue
+        # 谁的三角形贡献面积最小，谁就是噪声（删掉它几乎不改变图形）
+        poly = np.array(pts, np.float32).reshape(-1, 1, 2)
+        total: float = abs(cv2.contourArea(poly))
+        if total <= 0:
             break
-        del pts[i_max]
+        costs: list[float] = []
+        for i in range(n):
+            tri = np.array([pts[(i - 1) % n], pts[i], pts[(i + 1) % n]],
+                           np.float32).reshape(-1, 1, 2)
+            costs.append(abs(cv2.contourArea(tri)) / total)
+        i_min: int = int(np.argmin(costs))
+        if costs[i_min] > area_tol:
+            break
+        del pts[i_min]
     return np.array(pts, dtype=np.float32)
 
 
-def extract_polygon(hull: np.ndarray) -> np.ndarray:
-    """从凸包提取多边形顶点：精度由细到粗试，取第一个顶点数合理的结果。"""
+def extract_polygon(hull: np.ndarray, min_edge: float = 0.04) -> np.ndarray:
+    """从凸包提取多边形顶点：精度由细到粗试。
+
+    取第一个「顶点数在 3~7 且没有超短边」的结果：两个图形在一点相切时，切点
+    附近会挤出几个像素的小尖角，细化成一个 5 边形，其中一条边只有几十像素，
+    边长一悬殊就会把整个图形判成「其他」。短于周长 4% 的边按噪声处理，说明
+    当前精度切得太细，换粗一档再试。"""
     peri: float = cv2.arcLength(hull, True)
+    fallback: Optional[np.ndarray] = None
     for frac in (0.012, 0.018, 0.026, 0.036, 0.05):
         approx: np.ndarray = cv2.approxPolyDP(hull, frac * peri, True)
         approx = merge_close_vertices(approx, threshold=max(3.0, peri * 0.006))
         cand: np.ndarray = prune_collinear(
             approx.reshape(-1, 2).astype(np.float32))
-        if 3 <= len(cand) <= 7:
+        if not 3 <= len(cand) <= 7:
+            continue
+        if fallback is None:
+            fallback = cand
+        if min(side_lengths(cand)) >= min_edge * peri:
             return cand
-    return prune_collinear(approx.reshape(-1, 2).astype(np.float32))
+    return fallback if fallback is not None else cand
 
 
 def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
@@ -1103,6 +1131,64 @@ def drop_duplicate_loops(loops: list[np.ndarray], iou: float = 0.80
     return kept
 
 
+def _cluster_ring_indices(indices: np.ndarray, n: int,
+                          gap: int = 4) -> list[np.ndarray]:
+    """把环上的下标聚类成若干连续片段，首尾相接的两段合并成一段。"""
+    groups: list[list[int]] = []
+    for idx in indices.tolist():
+        if groups and idx - groups[-1][-1] <= gap:
+            groups[-1].append(idx)
+        else:
+            groups.append([idx])
+    if len(groups) > 1 and groups[0][0] <= gap and groups[-1][-1] >= n - 1 - gap:
+        groups[0] = groups.pop() + groups[0]
+    return [np.array(g) for g in groups]
+
+
+def split_at_junctions(pts: list[tuple[int, int]], nodes: list[dict],
+                       tol: float = 16.0, min_arc: float = 0.10,
+                       depth: int = 2) -> list[list[tuple[int, int]]]:
+    """环两次经过同一个交叉点时，在那里把环断成两条。
+
+    两个图形只在一个顶点相切时，该顶点处有 4 条链，按方向配对会把它们串成
+    一条 8 字形环：沿一个图形走一圈再沿另一个走一圈，两块面积方向相反、互相
+    抵消，整条环既不是任何一个图形，面积还小于自身凸包，最后被丢掉。把环在
+    「同一个交叉点被经过两次」的位置断开，就还原成两个独立图形。"""
+    arr: np.ndarray = np.array([[p[1], p[0]] for p in pts], float)
+    n: int = len(arr)
+    if depth <= 0 or n < 16:
+        return [pts]
+    min_gap: int = max(16, int(n * min_arc))
+    best: Optional[tuple[float, int, int]] = None
+    for nd in nodes:
+        center = np.array(nd["center"], float)
+        d: np.ndarray = np.linalg.norm(arr - center, axis=1)
+        near: np.ndarray = np.nonzero(d <= tol)[0]
+        if len(near) < 2:
+            continue
+        groups: list[np.ndarray] = _cluster_ring_indices(near, n)
+        if len(groups) < 2:
+            continue
+        reps: list[int] = [int(g[np.argmin(d[g])]) for g in groups]
+        for a in range(len(reps)):
+            for b in range(a + 1, len(reps)):
+                i, j = sorted((reps[a], reps[b]))
+                if min(j - i, n - (j - i)) < min_gap:
+                    continue
+                score: float = float(d[i] + d[j])
+                if best is None or score < best[0]:
+                    best = (score, i, j)
+    if best is None:
+        return [pts]
+    _, i, j = best
+    parts: list[list[tuple[int, int]]] = [pts[i:j + 1], pts[j:] + pts[:i + 1]]
+    out: list[list[tuple[int, int]]] = []
+    for part in parts:
+        if len(part) >= 8:
+            out.extend(split_at_junctions(part, nodes, tol, min_arc, depth - 1))
+    return out
+
+
 def split_at_pinches(pts: list[tuple[int, int]], tol: float = 6.5,
                      min_arc: float = 0.15,
                      depth: int = 2) -> list[list[tuple[int, int]]]:
@@ -1162,21 +1248,22 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     min_area: float = img_area * min_area_ratio
     result: list[np.ndarray] = []
     for pts in loops:
-        for piece in split_at_pinches(pts):
-            contour = np.array([[p[1], p[0]] for p in piece],
-                               np.int32).reshape(-1, 1, 2)
-            area: float = abs(cv2.contourArea(contour))
-            if area < min_area:
-                continue  # 交叉点残留的小环、笔尖回勾等噪声
-            peri: float = cv2.arcLength(contour, True)
-            if peri <= 0:
-                continue
-            hull_area: float = abs(cv2.contourArea(cv2.convexHull(contour)))
-            if area > hull_area * 1.02:
-                continue  # 自相交的乱环（面积超过自身凸包）
-            if 2.0 * area / peri < 8.0:
-                continue  # 过窄的细条、碎片（笔迹缝隙、页边阴影挤出的小环）
-            result.append(contour.reshape(-1, 2))
+        for piece in split_at_junctions(pts, nodes):
+            for sub in split_at_pinches(piece):
+                contour = np.array([[p[1], p[0]] for p in sub],
+                                   np.int32).reshape(-1, 1, 2)
+                area: float = abs(cv2.contourArea(contour))
+                if area < min_area:
+                    continue  # 交叉点残留的小环、笔尖回勾等噪声
+                peri: float = cv2.arcLength(contour, True)
+                if peri <= 0:
+                    continue
+                hull_area: float = abs(cv2.contourArea(cv2.convexHull(contour)))
+                if area > hull_area * 1.02:
+                    continue  # 自相交的乱环（面积超过自身凸包）
+                if 2.0 * area / peri < 8.0:
+                    continue  # 过窄的细条、碎片（笔迹缝隙、页边阴影挤出的小环）
+                result.append(contour.reshape(-1, 2))
     return drop_duplicate_loops(result)
 
 

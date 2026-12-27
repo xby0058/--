@@ -98,17 +98,32 @@ def merge_close_vertices(approx: np.ndarray, threshold: float = 5.0) -> np.ndarr
 
 
 def binarize_strokes(img: np.ndarray, img_area: float) -> np.ndarray:
-    """提取笔迹二值图（255=笔画）。Otsu 失败时退回自适应阈值。"""
+    """提取笔迹二值图（255=笔画）。
+
+    用「局部纸面亮度 − 像素灰度」的对比度判定笔迹，而不是固定灰度阈值：
+    同一张照片里笔压轻重差别很大（淡的那条边比浓的那条浅几十个灰阶），
+    全局阈值要么漏掉淡笔迹、要么把纸上深浅不均的阴影整片当笔迹。局部背景
+    用大核中值滤波估计，纸张明暗渐变被抵消掉。"""
     gray: np.ndarray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
-    _, binary = cv2.threshold(gray, 0, 255,
-                              cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    ink_ratio: float = float((binary > 0).mean())
-    # Otsu 在极端背景（全黑/大片阴影）下会失效，退回局部自适应阈值
-    if ink_ratio < 0.002 or ink_ratio > 0.30:
-        block: int = max(15, (int(min(gray.shape)) // 20) * 2 + 1)
-        binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                       cv2.THRESH_BINARY_INV, block, 8)
+    background: np.ndarray = cv2.medianBlur(gray, 31)
+    contrast: np.ndarray = background.astype(np.int16) - gray.astype(np.int16)
+    # 参考强度取高分位：最浓的笔迹与纸面反光的对比度，阈值取其一部分
+    reference: float = float(np.percentile(contrast, 99.5))
+    # 双阈值（滞回）：强像素作种子，弱像素只要与种子连通就保留。既收得住淡
+    # 到快看不见的一段边（它一定连着浓的那部分），又不会把纸面纹理、擦过的
+    # 铅笔痕这类「局部偏暗但从头到尾都不浓」的区域收进来
+    strong: np.ndarray = contrast > max(24.0, 0.55 * reference)
+    weak: np.ndarray = contrast > max(14.0, 0.18 * reference)
+    num_w, weak_labels = cv2.connectedComponents(weak.astype(np.uint8), connectivity=8)
+    seeded: np.ndarray = np.zeros(num_w, bool)
+    seeded[np.unique(weak_labels[strong])] = True
+    seeded[0] = False
+    binary: np.ndarray = np.where(seeded[weak_labels], 255, 0).astype(np.uint8)
+    # 笔压不匀时笔画会断成一串米粒状的小段，先做一次很小的闭运算把 1~2px 的
+    # 缝隙接上，否则骨架化后每条边都碎成几十段，配对无从下手
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
     # 去掉纸面噪点（小连通域）与整片深色区域（书脊、桌面、浓重阴影不是笔迹）
     num, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     min_noise: float = img_area * 5e-5
@@ -245,6 +260,16 @@ def build_stroke_graph(skel: np.ndarray) -> tuple[list[dict], list[dict]]:
                 continue
             closed: bool = path[0] in _neighbors(path[-1], chain_mask)
             chains.append(dict(poly=path, closed=closed))
+        # 闭环没有端点，只能从任意一点出发单向走，遇到对角捷径抄近路时会提前
+        # 停下，剩下的残段要么漏掉要么接不上；这里把没走到的像素继续走完
+        for start in pix:
+            if start in used:
+                continue
+            path = _walk_chain(start, chain_mask, used)
+            if len(path) < 4:
+                continue
+            closed = path[0] in _neighbors(path[-1], chain_mask)
+            chains.append(dict(poly=path, closed=closed))
     return nodes, chains
 
 
@@ -376,11 +401,33 @@ def pair_chain_ends(nodes: list[dict], chains: list[dict],
             ui = _tangent_away(chains[ci]["poly"], ki)
             uj = _tangent_away(chains[cj]["poly"], kj)
             turn: float = 1.0 + float(np.dot(ui, uj))
-            if turn > gap_cost:
+            # 断口在拐角上时两条边的方向本来就差很多（直角处差 90°），离得近的
+            # 断口不能只认「方向几乎共线」，否则每个拐角断笔都会让轮廓闭不上
+            limit: float = gap_cost if dist > 25.0 else 1.40
+            if turn > limit:
                 continue
             gap_candidates.append((turn + dist / gap_radius * 0.3,
                                    (ci, ki), (cj, kj)))
     for _, a, b in sorted(gap_candidates):
+        if a in pairing or b in pairing:
+            continue
+        pairing[a] = b
+        pairing[b] = a
+    # 兜底：细长三角形的尖端两条边几乎平行，方向判据认不出来，但两个端点
+    # 只差十几个像素，那就是同一个角的收笔处，直接接上
+    rest: list[tuple[tuple[int, int], tuple[int, int], float]] = []
+    for i in range(len(free)):
+        for j in range(i + 1, len(free)):
+            ci, ki = free[i]
+            cj, kj = free[j]
+            if ci == cj or (ci, ki) in pairing or (cj, kj) in pairing:
+                continue
+            pi = chains[ci]["poly"][0] if ki == 0 else chains[ci]["poly"][-1]
+            pj = chains[cj]["poly"][0] if kj == 0 else chains[cj]["poly"][-1]
+            dist = float(np.hypot(pi[1] - pj[1], pi[0] - pj[0]))
+            if dist <= 18.0:
+                rest.append(((ci, ki), (cj, kj), dist))
+    for a, b, _ in sorted(rest, key=lambda r: r[2]):
         if a in pairing or b in pairing:
             continue
         pairing[a] = b
@@ -424,7 +471,13 @@ def trace_strokes(chains: list[dict], pairing: dict,
                 continue
             gap: float = float(np.hypot(pts[0][1] - pts[-1][1],
                                         pts[0][0] - pts[-1][0]))
-            if gap <= close_tol:
+            # 允许小缺口：手绘收笔总会差几个像素，重叠处分流也可能漏一小段。
+            # 缺口只占周长很小一部分时补一条短弦影响不大；缺口很大则说明这条
+            # 轨迹根本没走完一圈，补弦会横穿图形内部、凭空造出假图形。
+            span: float = float(np.linalg.norm(np.diff(
+                np.array([[p[1], p[0]] for p in pts], float), axis=0),
+                axis=1).sum()) if len(pts) > 1 else 0.0
+            if gap <= max(close_tol, 0.18 * span):
                 loops.append(pts)
     return loops
 
@@ -546,8 +599,8 @@ def classify_quadrilateral(pts: np.ndarray) -> str:
     angles: list[float] = interior_angles(pts)
     has_right_angle: bool = all(abs(a - 90) < 15 for a in angles)
     all_sides_equal: bool = (max_e - min_e) / (min_e + 1e-9) < 0.15
-    opposite_equal: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.15
-                            and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.15)
+    opposite_equal: bool = (abs(e0 - e2) / ((e0 + e2) / 2 + 1e-9) < 0.18
+                            and abs(e1 - e3) / ((e1 + e3) / 2 + 1e-9) < 0.18)
 
     def is_parallel(a: int, b: int, c: int, d: int) -> bool:
         ang: float = angle_between(pts[b] - pts[a], pts[d] - pts[c])
@@ -583,16 +636,19 @@ def corner_interior_angle(pts: np.ndarray, idx: int, k: int = 20) -> float:
     return 180.0 - angle_between(v1, v2)
 
 
-def detect_sector(contour: np.ndarray) -> Optional[dict]:
+def detect_sector(contour: np.ndarray, area: float) -> Optional[dict]:
     """扇形检测：边界由「两条笔直半径 + 一段弧」构成（手绘弧可能并不圆）。
 
-    先用转角找尖角，再逐段衡量拱度：除了一条边明显拱起，其余边应当笔直。"""
+    先用转角找尖角，再逐段衡量拱度：除了一条边明显拱起，其余边应当笔直。
+    窄扇形和三角形在轮廓上几乎一样（很窄的弧与它的弦只差几个像素），单看
+    形状分不开，所以最后用「两条半径等长 + 面积等于 (1/2)r²θ」来把关：
+    真扇形满足扇形面积公式，三角形只有它的一部分，差得很明显。"""
     pts: np.ndarray = contour.reshape(-1, 2).astype(np.float32)
     if len(pts) < 32:
         return None
     corners: list[int] = find_corners(pts)
-    if len(corners) not in (2, 3):
-        return None
+    if len(corners) != 3:
+        return None  # 扇形必然是「圆心 + 弧的两端」三个角点
     m: int = len(corners)
     bends: list[float] = [segment_bend(pts, corners[i], corners[(i + 1) % m])
                           for i in range(m)]
@@ -607,8 +663,14 @@ def detect_sector(contour: np.ndarray) -> Optional[dict]:
         return None  # 圆心角过小/过大，不像扇形（尖角应该是能看出来的角）
     tip: int = corners[tip_pos]
     others: list[int] = [c for j, c in enumerate(corners) if j != tip_pos]
-    radius: float = float(np.mean([np.linalg.norm(pts[o] - pts[tip])
-                                   for o in others]))
+    radii: list[float] = [float(np.linalg.norm(pts[o] - pts[tip])) for o in others]
+    radius: float = float(np.mean(radii))
+    if min(radii) < 1e-6 or abs(radii[0] - radii[1]) / radius > 0.12:
+        return None  # 两条半径长度差太多，不是同一个扇形的两条半径
+    theta: float = math.radians(angles[tip_pos])
+    sector_area: float = 0.5 * radius * radius * theta
+    if abs(area - sector_area) / (area + 1e-9) > 0.15:
+        return None  # 面积对不上扇形面积公式 → 其实是多边形
     return dict(center=pts[tip].tolist(), radius=radius, angle=angles[tip_pos])
 
 
@@ -707,6 +769,37 @@ def fmt_len_list(values: list[float], scale: Optional[float]) -> str:
     return " / ".join(fmt_len(v, scale) for v in values)
 
 
+def prune_collinear(verts: np.ndarray, angle_tol: float = 162.0) -> np.ndarray:
+    """去掉近共线的顶点：手绘的直边有起伏，拟合会在一条边上多切出顶点，
+    顶点数一多就会把三角形当成四边形、把五边形当成六边形。"""
+    pts: list[np.ndarray] = [np.asarray(v, float) for v in verts]
+    while len(pts) > 3:
+        n: int = len(pts)
+        angles: list[float] = []
+        for i in range(n):
+            v1: np.ndarray = pts[(i + 1) % n] - pts[i]
+            v2: np.ndarray = pts[(i - 1) % n] - pts[i]
+            angles.append(angle_between(v1, v2))
+        i_max: int = int(np.argmax(angles))
+        if angles[i_max] < angle_tol:
+            break
+        del pts[i_max]
+    return np.array(pts, dtype=np.float32)
+
+
+def extract_polygon(hull: np.ndarray) -> np.ndarray:
+    """从凸包提取多边形顶点：精度由细到粗试，取第一个顶点数合理的结果。"""
+    peri: float = cv2.arcLength(hull, True)
+    for frac in (0.012, 0.018, 0.026, 0.036, 0.05):
+        approx: np.ndarray = cv2.approxPolyDP(hull, frac * peri, True)
+        approx = merge_close_vertices(approx, threshold=max(3.0, peri * 0.006))
+        cand: np.ndarray = prune_collinear(
+            approx.reshape(-1, 2).astype(np.float32))
+        if 3 <= len(cand) <= 7:
+            return cand
+    return prune_collinear(approx.reshape(-1, 2).astype(np.float32))
+
+
 def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
     """对一条闭合笔画做识别：返回图形类别、细分特性与尺寸信息。
 
@@ -759,7 +852,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
 
     # 2) 扇形
     if solidity > 0.90:
-        sector = detect_sector(contour)
+        sector = detect_sector(contour, area)
         if sector:
             r = float(sector["radius"])
             theta = float(sector["angle"])
@@ -780,10 +873,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
         ])
 
     # 4) 多边形：按顶点数细分，n<8 报 n 边形
-    hull_peri: float = cv2.arcLength(hull, True)
-    approx: np.ndarray = cv2.approxPolyDP(hull, 0.015 * hull_peri, True)
-    approx = merge_close_vertices(approx, threshold=max(3.0, hull_peri * 0.005))
-    verts: np.ndarray = approx.reshape(-1, 2).astype(np.float32)
+    verts: np.ndarray = extract_polygon(hull)
     n_vertices: int = len(verts)
     sides: list[float] = side_lengths(verts)
 
@@ -813,9 +903,8 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
         ])
 
     if 5 <= n_vertices <= 7:
-        if max(sides) / (min(sides) + 1e-9) > 2.0:
-            # 五边形以上的图形都是按正多边形画的，长短边悬殊说明这条环是
-            # 几个图形在交叉点串错了，拼出来的假多边形
+        if max(sides) / (min(sides) + 1e-9) > 3.5:
+            # 边长悬殊到这个程度，基本是几条笔画在交叉点串错了拼出来的假多边形
             return result("其他", "其他", [
                 f"周长 {fmt_len(peri, scale)}",
                 f"面积 {fmt_area(area, scale)}",

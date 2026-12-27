@@ -596,10 +596,14 @@ def triangle_traits(sides: list[float], angles: list[float]) -> list[str]:
     if is_equilateral:
         traits.append("等边")
         return traits
-    # 等腰：存在两边之比接近 1
-    if (abs(s[0] - s[1]) / ((s[0] + s[1]) / 2) < 0.08
-            or abs(s[1] - s[2]) / ((s[1] + s[2]) / 2) < 0.08
-            or abs(s[0] - s[2]) / ((s[0] + s[2]) / 2) < 0.08):
+    # 等腰：存在两边之比接近 1。
+    # 直角三角形的两条直角边常常一长一短（690 vs 283），但斜边与长边的
+    # 偏差可能也只有 7%（690 vs 639），被误判成「等腰直角」。改用严格的
+    # 对称检测：最短边与中间边接近（底等腰），或最长边与中间边接近（顶等腰），
+    # 且偏差 < 5% 才算等腰。
+    def _close(a: float, b: float) -> bool:
+        return abs(a - b) / ((a + b) / 2) < 0.05
+    if _close(s[0], s[1]) or _close(s[1], s[2]):
         traits.append("等腰")
     if abs(max_angle - 90) <= 6:
         traits.append("直角")

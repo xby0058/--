@@ -1,4 +1,6 @@
 import os
+import sys
+import glob
 import argparse
 import cv2
 import numpy as np
@@ -8,20 +10,57 @@ from PIL import Image, ImageDraw, ImageFont
 # ============================ 字体与文字绘制 ============================
 
 def get_chinese_font(size=24):
-    """尝试加载 Windows 系统自带的中文字体，返回 ImageFont 对象。"""
-    font_candidates = [
-        "C:/Windows/Fonts/simhei.ttf",    # 黑体
-        "C:/Windows/Fonts/msyh.ttc",      # 微软雅黑
-        "C:/Windows/Fonts/simsun.ttc",    # 宋体
-        "C:/Windows/Fonts/msyhbd.ttc",    # 微软雅黑粗体
-    ]
+    """按当前平台查找系统中文字体，返回 ImageFont 对象。"""
+    font_candidates = []
+    if sys.platform.startswith("win"):
+        font_candidates += [
+            "C:/Windows/Fonts/simhei.ttf",    # 黑体
+            "C:/Windows/Fonts/msyh.ttc",      # 微软雅黑
+            "C:/Windows/Fonts/simsun.ttc",    # 宋体
+            "C:/Windows/Fonts/msyhbd.ttc",    # 微软雅黑粗体
+        ]
+    elif sys.platform == "darwin":
+        font_candidates += [
+            "/System/Library/Fonts/PingFang.ttc",          # 苹方
+            "/System/Library/Fonts/STHeiti Medium.ttc",    # 华文黑体
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",  # 冬青黑体
+            "/Library/Fonts/Arial Unicode.ttf",            # Arial Unicode MS
+        ]
+    else:
+        font_candidates += [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",  # Noto CJK（Debian/Ubuntu）
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Medium.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",  # 部分发行版路径
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",            # 文泉驿正黑
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",          # 文泉驿微米黑
+            "/usr/share/fonts/truetype/arphic/uming.ttc",              # AR PL 明体
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/local/share/fonts/NotoSansCJK-Regular.ttc",          # 手动安装
+        ]
+        # 兜底扫描：覆盖字体装在非常规路径的发行版
+        patterns = ["*CJK*", "*wqy*", "*DroidSansFallback*", "*hei*", "*song*", "*ming*"]
+        for root in ("/usr/share/fonts", "/usr/local/share/fonts",
+                     os.path.expanduser("~/.fonts"),
+                     os.path.expanduser("~/.local/share/fonts")):
+            for pat in patterns:
+                for ext in (".ttc", ".ttf", ".otf"):
+                    font_candidates += sorted(glob.glob(os.path.join(root, "**", pat + ext),
+                                                        recursive=True))
+
     for font_path in font_candidates:
         try:
             return ImageFont.truetype(font_path, size)
         except (OSError, IOError):
             continue
-    print("警告：未找到可用的中文字体，文字可能显示为方块。")
-    return ImageFont.load_default()
+    print("警告：未找到可用的中文字体，标签将显示为方块。请安装中文字体后重试：")
+    print("      Linux:   sudo apt install fonts-noto-cjk   # 或 fonts-wqy-microhei")
+    print("      macOS:   系统自带 PingFang；精简系统可装 Noto Sans CJK SC")
+    print("      Windows: 需存在 C:/Windows/Fonts/simhei.ttf 或 msyh.ttc")
+    try:
+        return ImageFont.load_default(size=size)  # Pillow>=10.1 支持指定字号
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def put_chinese_text(img, text, position, font, color=(0, 0, 255), bg_color=None):

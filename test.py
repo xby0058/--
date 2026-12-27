@@ -1569,6 +1569,40 @@ def _photo_foreground(small: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return mask, lab
 
 
+def _split_core_by_shade(core: np.ndarray, chroma: np.ndarray, L: np.ndarray,
+                         chr_hi: float, lum_hi: float
+                         ) -> list[np.ndarray]:
+    """把一个核心按更严的彩度/亮度阈值再切细，返回核心自身或它的几片。
+
+    两张同色贴纸、一摞卡片贴在一起时，前景掩码和强阈值核心都连成一片，但它们
+    的印刷色、新旧程度仍有深浅差：阈值往严里慢慢拧，几张纸就依次分开。球面、
+    圆顶这类单个物体的明暗渐变也会被切，但切出来总是一大一小（亮的那侧只是一
+    条月牙），所以要求每片都占核心的 12% 以上、最大的一片不超过 75%、几片合
+    起来还要占核心的 60%，不满足就原样返回；几步里切得最细的那一档优先。"""
+    area: float = float((core > 0).sum())
+    if area <= 0:
+        return [core]
+    best: list[np.ndarray] = []
+    for arr, base, step in ((chroma, chr_hi, 4.0), (L, lum_hi, 8.0)):
+        for k in range(1, 7):
+            level: float = base + step * k
+            if level >= 254.0:
+                break
+            sub: np.ndarray = ((core > 0) & (arr > level)).astype(np.uint8)
+            num, labels, stats, _ = cv2.connectedComponentsWithStats(
+                sub, connectivity=8)
+            pieces: list[np.ndarray] = [(labels == i).astype(np.uint8) * 255
+                                        for i in range(1, num)
+                                        if stats[i, cv2.CC_STAT_AREA] >= area * 0.12]
+            if not 2 <= len(pieces) <= 4 or len(pieces) <= len(best):
+                continue
+            sizes: list[float] = [float((p > 0).sum()) for p in pieces]
+            if max(sizes) > area * 0.75 or sum(sizes) < area * 0.60:
+                continue
+            best = pieces
+    return best or [core]
+
+
 def _split_touching_objects(mask: np.ndarray, lab: np.ndarray) -> np.ndarray:
     """把被闭运算粘成一片的多个物体按各自的核心拆开。
 
@@ -1579,7 +1613,9 @@ def _split_touching_objects(mask: np.ndarray, lab: np.ndarray) -> np.ndarray:
 
     判定要不要拆：一块里有 3 个以上核心直接拆；只有 2 个核心时，先看两个
     核心的「分界线」是不是一道细腰——粘在一起的两张贴纸在接缝处只有几个
-    像素厚，而一个物体身上两块亮斑之间是宽厚的实体，不该被切开。"""
+    像素厚，而一个物体身上两块亮斑之间是宽厚的实体，不该被切开。同色的几张
+    纸连成一个核心时，先在核心内部按更严的阈值再分一次（见 _split_core_by_shade），
+    分出来的两片就直接当两块拆。"""
     area_img: float = float(mask.size)
     lum_hi, _, chr_hi, _ = _photo_background_cues(lab)
     L: np.ndarray = lab[:, :, 0]
@@ -1592,21 +1628,34 @@ def _split_touching_objects(mask: np.ndarray, lab: np.ndarray) -> np.ndarray:
                         if stats_s[i, cv2.CC_STAT_AREA] >= area_img * 0.005]
     if len(seeds) < 3:
         return mask
+    # 种子：(核心掩码, 是否是由细分得到的)。细分得到的种子只要两片就足以拆开
+    seed_masks: list[tuple[np.ndarray, bool]] = []
+    for s in seeds:
+        core: np.ndarray = (strong_labels == s).astype(np.uint8) * 255
+        pieces: list[np.ndarray] = _split_core_by_shade(core, chroma, L,
+                                                        chr_hi, lum_hi)
+        if len(pieces) > 1:
+            seed_masks.extend((p, True) for p in pieces)
+        else:
+            seed_masks.append((core, False))
     num, labels, _, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     out: np.ndarray = mask.copy()
     kernel: np.ndarray = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     for i in range(1, num):
         comp: np.ndarray = labels == i
-        inside: list[int] = [s for s in seeds if np.any(strong_labels[comp] == s)]
+        inside: list[int] = [k for k, (sm, _) in enumerate(seed_masks)
+                             if np.any((sm > 0) & comp)]
         # 只有 3 个以上核心才拆：一个物体上偶尔有第二块亮斑，两个都能凑巧，
-        # 但「一块里挤着三四个各自独立的核心」基本就是一堆挨着的物体了
-        if len(inside) < 3:
+        # 但「一块里挤着三四个各自独立的核心」基本就是一堆挨着的物体了。
+        # 细分核心里分出来的两片是例外：同色物体上深浅的接缝已经过一轮筛选
+        if len(inside) < 3 and not (len(inside) == 2
+                                    and all(seed_masks[k][1] for k in inside)):
             continue
         best_d: np.ndarray = np.full(mask.shape, np.inf, np.float32)
         best_k: np.ndarray = np.zeros(mask.shape, np.int32)
-        for k, s in enumerate(inside):
+        for k, idx in enumerate(inside):
             # 到第 k 个核心的最近距离：核心之外的距离场，核心内部为 0
-            free: np.ndarray = (strong_labels != s).astype(np.uint8) * 255
+            free: np.ndarray = np.where(seed_masks[idx][0] > 0, 0, 255).astype(np.uint8)
             dist: np.ndarray = cv2.distanceTransform(free, cv2.DIST_L2, 5)
             closer: np.ndarray = comp & (dist < best_d)
             best_d[closer] = dist[closer]

@@ -1626,6 +1626,19 @@ def _mask_solidity(mask: np.ndarray) -> float:
                  / (abs(cv2.contourArea(cv2.convexHull(contour))) + 1e-9))
 
 
+def _overexposed_fraction(img: np.ndarray, mask: np.ndarray,
+                          level: int = 235) -> float:
+    """掩码内「三个通道都快顶到 255」的像素占比。
+
+    信号灯、路灯这类发光体在照片里是一片过曝的白，轮廓只反映光晕，不反映
+    物体本身的边；被闪光灯打爆的高光同理。一整块过曝区域谈不上形状。"""
+    clipped: np.ndarray = img.min(axis=2) >= level
+    body: np.ndarray = mask > 0
+    if not body.any():
+        return 0.0
+    return float(clipped[body].mean())
+
+
 def _refine_with_grabcut(img: np.ndarray, mask: np.ndarray,
                         erode_px: int = 5, iters: int = 5) -> np.ndarray:
     """GrabCut 精修：掩码内核作确定前景，画面边框作确定背景。
@@ -1885,6 +1898,8 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         pruned: np.ndarray = _prune_thin_parts(comp)
         if _mask_solidity(pruned) > _mask_solidity(comp) + 0.05:
             comp = pruned
+        if _overexposed_fraction(small, comp) > 0.08:
+            continue  # 主体大面积三通道过曝：是发光的路灯/信号灯，不是能测边的实物
         comp = _drop_glare_lobe(comp, lab, grad)
         comp = _cut_weak_boundary(comp, grad)
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,

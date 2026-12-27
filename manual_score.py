@@ -1,16 +1,19 @@
 """手动打分程序：逐张显示 test.py 识别结果图（只显示图形名称，禁用参数），
-由用户在终端给每张图打分（0~1），最后统计各批次平均分并写入 score.log。
+在 OpenCV 窗口里直接打分（键盘快捷键或鼠标点按钮），最后统计各批次平均分
+并写入 score.log。
 
 用法：
     python3 manual_score.py                # 跑全部四个批次
     python3 manual_score.py draw_simple    # 只跑某一个批次
 
-打分约定（和 auto_eval.py 的档位一致，方便对照）：
-    1.0   所有图形都识别对了
-    0.75  图形都识别出来了，但有命名/轮廓问题
-    0.5   只识别出一部分
-    0     几乎全错 / 全没识别出来
-也可以直接输入任意小数（0~1），回车确认。
+窗口快捷键：
+    1  →  1.00   全部识别正确
+    2  →  0.75   都识别出来了，但有参数/命名问题
+    3  →  0.50   只识别出一部分
+    0  →  0.00   几乎全错 / 没识别出来
+    q  →  跳过本张
+    e  →  结束本批次
+    鼠标左键点击右侧按钮面板上的分数按钮，等效于对应快捷键
 """
 from typing import *
 import contextlib
@@ -57,17 +60,23 @@ def detect_without_params(image_path: str, mode: str) -> list[dict]:
     return results or []
 
 
-# ============================ 显示 + 打分 ============================
+# ============================ 显示 + 打分（GUI） ============================
 
-def show_and_score(image_path: str, results: list[dict], font, small_font,
-                   batch: str, index: int, total: int) -> float:
-    """在窗口里显示标注图（只画轮廓 + 名称，不带参数面板），等用户输入分数。"""
-    img = cv2.imread(image_path)
-    if img is None:
-        print(f"  无法读取 {image_path}，记 0 分")
-        return 0.0
+# 快捷键 → 分数 档位（与 auto_eval 一致）
+SCORE_KEYS: dict[str, float] = {
+    "1": 1.0,
+    "2": 0.75,
+    "3": 0.5,
+    "0": 0.0,
+}
 
-    # 自己画一张简化版标注图：只画轮廓、只写名称，不带右侧参数面板
+PANEL_W: int = 260          # 右侧按钮面板宽度
+TARGET_H: int = 700         # 统一缩放到这个高度，避免大图撑爆屏幕
+
+
+def _build_image_canvas(img: np.ndarray, results: list[dict],
+                        font, small_font) -> np.ndarray:
+    """画一张简化版标注图：只画轮廓 + 名称，不带右侧参数面板。"""
     canvas: np.ndarray = img.copy()
     for i, res in enumerate(results):
         color: tuple[int, int, int] = tool.GROUP_COLORS.get(
@@ -81,34 +90,153 @@ def show_and_score(image_path: str, results: list[dict], font, small_font,
         canvas = tool.put_chinese_text(
             canvas, label, (x, max(y - 26, 18)), font,
             color=color, bg_color=(255, 255, 255))
+    return canvas
 
-    # 顶部加一行批次提示
-    hint: str = f"[{batch}  {index}/{total}]  {os.path.basename(image_path)}"
-    canvas = tool.put_chinese_text(canvas, hint, (10, 10), small_font,
-                                   color=(0, 0, 255), bg_color=(255, 255, 255))
 
-    win: str = "手动打分 - 看图后在终端输入分数"
+def _build_panel(height: int, font, small_font, batch: str, index: int,
+                 total: int, file_name: str,
+                 names: list[str]) -> tuple[np.ndarray, list[tuple[float, tuple[int, int, int, int]]]]:
+    """画右侧按钮面板，返回 (面板图, [(分数, (x1,y1,x2,y2)), ...] 按钮矩形)。"""
+    panel: np.ndarray = np.full((height, PANEL_W, 3), 245, np.uint8)
+    pad: int = 14
+    y: int = pad
+
+    def draw_text(text: str, f, color=(20, 20, 20)) -> int:
+        nonlocal y
+        panel[:] = tool.put_chinese_text(panel, text, (pad, y), f, color=color)
+        y += 28
+        return y
+
+    draw_text(f"[{batch}  {index}/{total}]", font, color=(0, 0, 200))
+    draw_text(file_name, small_font)
+    y += 6
+    draw_text("识别结果：", small_font, color=(80, 80, 80))
+    for n in names or ["（无）"]:
+        draw_text(f"  · {n}", small_font, color=(60, 60, 60))
+    y += 10
+
+    buttons: list[tuple[float, tuple[int, int, int, int]]] = []
+    button_specs: list[tuple[str, str, float, tuple[int, int, int]]] = [
+        ("1", "1.00  全部正确", 1.0, (60, 180, 60)),
+        ("2", "0.75  都识别有问题", 0.75, (60, 180, 200)),
+        ("3", "0.50  部分识别", 0.5, (60, 140, 230)),
+        ("0", "0.00  几乎全错", 0.0, (200, 60, 60)),
+    ]
+    btn_h: int = 56
+    gap: int = 10
+    for key, label, score, bgr in button_specs:
+        x1, y1 = pad, y
+        x2, y2 = PANEL_W - pad, y + btn_h
+        cv2.rectangle(panel, (x1, y1), (x2, y2), bgr, thickness=-1)
+        panel[:] = tool.put_chinese_text(
+            panel, f"[{key}] {label}", (x1 + 10, y1 + 14),
+            font, color=(255, 255, 255))
+        buttons.append((score, (x1, y1, x2, y2)))
+        y = y2 + gap
+
+    y += 6
+    draw_text("q=跳过  e=结束批次", small_font, color=(120, 120, 120))
+    return panel, buttons
+
+
+def show_and_score(image_path: str, results: list[dict], font, small_font,
+                   batch: str, index: int, total: int) -> float:
+    """在 OpenCV 窗口里显示标注图 + 右侧按钮面板，键盘或鼠标打分。
+
+    返回值：
+        0~1   有效分数
+        -1    跳过本张
+        -2    结束本批次
+    """
+    img = cv2.imread(image_path)
+    if img is None:
+        print(f"  无法读取 {image_path}，记 0 分")
+        return 0.0
+
+    canvas: np.ndarray = _build_image_canvas(img, results, font, small_font)
+
+    # 统一缩放到 TARGET_H，避免大图撑爆屏幕
+    h, w = canvas.shape[:2]
+    scale: float = TARGET_H / h
+    if abs(scale - 1.0) > 1e-3:
+        new_w: int = max(1, int(w * scale))
+        new_h: int = TARGET_H
+        canvas = cv2.resize(canvas, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+    names: list[str] = [r["name"] for r in results]
+    panel, buttons = _build_panel(canvas.shape[0], font, small_font,
+                                 batch, index, total,
+                                 os.path.basename(image_path), names)
+
+    # 左右拼：图 + 面板
+    view: np.ndarray = np.hstack([canvas, panel])
+
+    win: str = "手动打分"
     try:
-        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
-        cv2.imshow(win, canvas)
-        cv2.waitKey(1)  # 触发一次重绘
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        cv2.resizeWindow(win, view.shape[1], view.shape[0])
+        # 先 imshow + 多跑几帧事件循环让窗口「实体化」：
+        # OpenCV 在 Wayland/Gnome 下，Qt 后端需要多次 waitKey 才会把窗口 handler
+        # 建好，紧接着 setMouseCallback 否则会报 NULL window handler。
+        cv2.imshow(win, view)
+        for _ in range(10):
+            cv2.waitKey(30)
     except cv2.error:
-        print("  （无法弹窗，请直接看文件打分）")
+        print("  （无法创建窗口）")
+        return -1.0
 
-    # 终端输入分数
+    picked: dict = {"score": None}
+
+    def on_mouse(event, x, y, flags, param):
+        if event != cv2.EVENT_LBUTTONDOWN:
+            return
+        # 面板在右侧，x 偏移量减去画布宽度
+        offset_x: int = canvas.shape[1]
+        for score, (x1, y1, x2, y2) in buttons:
+            if x1 + offset_x <= x <= x2 + offset_x and y1 <= y <= y2:
+                picked["score"] = score
+                break
+
+    # 窗口已实体化，现在注册鼠标回调才安全
+    try:
+        cv2.setMouseCallback(win, on_mouse)
+    except cv2.error:
+        print("  （警告：鼠标回调注册失败，仍可用键盘快捷键打分）")
+
     while True:
-        raw: str = input(f"  分数 (0~1, 回车确认; q 跳过本张, e 提前结束本批次): ").strip()
-        if raw.lower() == "q":
-            return -1.0   # 跳过
-        if raw.lower() == "e":
-            return -2.0   # 结束本批次
-        try:
-            s: float = float(raw)
-            if 0.0 <= s <= 1.0:
-                return s
-            print("  请输入 0~1 之间的数")
-        except ValueError:
-            print("  输入无效，重新输入")
+        cv2.imshow(win, view)
+        key: int = cv2.waitKey(30) & 0xFF
+
+        if picked["score"] is not None:
+            s: float = picked["score"]
+            picked["score"] = None
+            try:
+                cv2.destroyWindow(win)
+            except cv2.error:
+                pass
+            return s
+
+        if key == 255 or key == -1:
+            continue
+        ch: str = chr(key).lower() if 0 <= key < 256 else ""
+        if ch in SCORE_KEYS:
+            try:
+                cv2.destroyWindow(win)
+            except cv2.error:
+                pass
+            return SCORE_KEYS[ch]
+        if ch == "q":
+            try:
+                cv2.destroyWindow(win)
+            except cv2.error:
+                pass
+            return -1.0
+        if ch == "e":
+            try:
+                cv2.destroyWindow(win)
+            except cv2.error:
+                pass
+            return -2.0
 
 
 # ============================ 批次遍历 ============================

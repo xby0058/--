@@ -785,12 +785,6 @@ def build_result_canvas(img: np.ndarray, results: list[dict],
     panel_w: int = 430
     line_h: int = 24
     pad: int = 14
-    entries: list[tuple[str, str, list[str]]] = []
-    for i, res in enumerate(results):
-        for j, line in enumerate(res["lines"]):
-            entries.append((res["name"] if j == 0 else "",
-                            res["group"], [line]))
-
     body: list[tuple[str, tuple[int, int, int], int]] = []
     body.append((f"识别结果（比例尺：{'1 cm = %.1f px' % scale if scale else '未标定，尺寸为像素'}）",
                  (30, 30, 30), pad))
@@ -814,6 +808,58 @@ def build_result_canvas(img: np.ndarray, results: list[dict],
                                color=color)
         y += line_h + extra
     return out
+
+
+# ============================ 比例尺标定（鼠标点击） ============================
+
+def calibrate_scale_interactive(img: np.ndarray, font: ImageFont) -> Optional[float]:
+    """在窗口中点击相距 1 厘米的两点，返回每厘米像素数；ESC 或无法弹窗时返回 None。"""
+    win: str = "Scale - click 2 points = 1cm (ESC to skip)"
+    picked: list[tuple[int, int]] = []
+
+    def on_mouse(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and len(picked) < 2:
+            picked.append((int(x), int(y)))
+
+    try:
+        cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
+        cv2.setMouseCallback(win, on_mouse)
+    except cv2.error:
+        print("警告：无法创建窗口，跳过比例尺标定（可用 --px-per-cm 指定）。")
+        return None
+
+    hint: str = "请点击两点：它们在图中相距 1 厘米（ESC 跳过标定）"
+    while True:
+        view: np.ndarray = img.copy()
+        view = put_chinese_text(view, hint, (16, 16), font,
+                                color=(0, 0, 255), bg_color=(255, 255, 255))
+        for p in picked:
+            cv2.circle(view, p, 5, (0, 0, 255), -1)
+        if len(picked) == 2:
+            cv2.line(view, picked[0], picked[1], (255, 0, 0), 2)
+            d: float = math.hypot(picked[0][0] - picked[1][0],
+                                  picked[0][1] - picked[1][1])
+            view = put_chinese_text(view, f"{d:.1f} 像素 = 1 厘米，按任意键确认",
+                                    (16, 50), font, color=(0, 0, 255),
+                                    bg_color=(255, 255, 255))
+        cv2.imshow(win, view)
+        key: int = cv2.waitKey(30) & 0xFF
+        if key == 27:
+            picked.clear()
+            cv2.destroyWindow(win)
+            return None
+        # 用户直接关掉窗口时也算取消
+        if cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+            cv2.destroyAllWindows()
+            return None
+        if len(picked) == 2 and key != 255:
+            d = math.hypot(picked[0][0] - picked[1][0],
+                           picked[0][1] - picked[1][1])
+            cv2.destroyWindow(win)
+            if d < 1:
+                print("警告：两点距离过近，忽略比例尺标定。")
+                return None
+            return d
 
 
 # ============================ 主识别流程 ============================
@@ -870,7 +916,8 @@ def print_report(results: list[dict], scale: Optional[float]) -> None:
 
 
 def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
-                  save: bool = False, show: bool = True) -> None:
+                  save: bool = False, show: bool = True,
+                  px_per_cm: Optional[float] = None) -> None:
     # 1. 读取图像
     img = cv2.imread(image_path)
     if img is None:
@@ -879,8 +926,12 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
     font: ImageFont = get_chinese_font(size=22)
     small_font: ImageFont = get_chinese_font(size=18)
 
-    # 2. 尚未标定比例尺，尺寸先以像素为单位输出
-    scale: Optional[float] = None
+    # 2. 比例尺：命令行指定，或在窗口中点选相距 1cm 的两点
+    scale: Optional[float] = px_per_cm
+    if scale is None and show:
+        scale = calibrate_scale_interactive(img, font)
+    elif scale is None:
+        print("提示：未指定 --px-per-cm 且未显示窗口，尺寸将以像素为单位输出。")
 
     # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
     loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
@@ -918,6 +969,8 @@ if __name__ == "__main__":
     parser.add_argument("--save", action="store_true", help="保存结果图像")
     parser.add_argument("--min-area-ratio", type=float, default=0.001,
                         help="最小面积占图像面积比例（默认 0.001）")
+    parser.add_argument("--px-per-cm", type=float, default=None,
+                        help="每厘米对应的像素数（给定后跳过鼠标点选比例尺）")
     parser.add_argument("--no-show", action="store_true", help="不显示窗口")
     args: argparse.Namespace = parser.parse_args()
     detect_shapes(
@@ -925,4 +978,5 @@ if __name__ == "__main__":
         min_area_ratio=args.min_area_ratio,
         save=args.save,
         show=not args.no_show,
+        px_per_cm=args.px_per_cm,
     )

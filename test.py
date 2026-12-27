@@ -109,13 +109,20 @@ def binarize_strokes(img: np.ndarray, img_area: float) -> np.ndarray:
         block: int = max(15, (int(min(gray.shape)) // 20) * 2 + 1)
         binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
                                        cv2.THRESH_BINARY_INV, block, 8)
-    # 去掉纸面噪点（小连通域）
+    # 去掉纸面噪点（小连通域）与整片深色区域（书脊、桌面、浓重阴影不是笔迹）
     num, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
     min_noise: float = img_area * 5e-5
+    thickness: np.ndarray = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
     clean: np.ndarray = np.zeros_like(binary)
     for i in range(1, num):
-        if stats[i, cv2.CC_STAT_AREA] >= min_noise:
-            clean[labels == i] = 255
+        if stats[i, cv2.CC_STAT_AREA] < min_noise:
+            continue
+        comp: np.ndarray = labels == i
+        # 笔迹半宽只有几个像素；半宽很大的是成片深色区域，骨架化后会在其内部
+        # 的亮缝上绕出假轮廓（例如拍进画面的书脊、桌面）
+        if float(thickness[comp].max()) > 14.0:
+            continue
+        clean[comp] = 255
     return clean
 
 

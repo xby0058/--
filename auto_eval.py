@@ -269,14 +269,157 @@ def run_all(paths: list[str], mode: str, verbose: bool) -> dict[str, list[dict]]
     return found
 
 
+# ============================ 评分 ============================
+
+def _parse_metric(lines: list[str], prefix: str) -> Optional[float]:
+    """从识别输出的文字里取「面积 / 周长」的数值（比例尺未标定时单位是像素）。"""
+    for line in lines:
+        if line.startswith(prefix):
+            m = re.search(r"[-+]?\d+(?:\.\d+)?", line)
+            if m:
+                return float(m.group())
+    return None
+
+
+def _iou(gt_pts: list, res_pts: np.ndarray, size: tuple[int, int]) -> float:
+    """真值图形与识别轮廓的填充区域 IoU。"""
+    h, w = size
+    m1: np.ndarray = np.zeros((h, w), np.uint8)
+    m2: np.ndarray = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(m1, [np.round(np.asarray(gt_pts, float)).astype(np.int32)
+                      .reshape(-1, 1, 2)], 255)
+    cv2.fillPoly(m2, [np.asarray(res_pts, float).round().astype(np.int32)
+                      .reshape(-1, 1, 2)], 255)
+    inter: float = float(np.logical_and(m1 > 0, m2 > 0).sum())
+    union: float = float(np.logical_or(m1 > 0, m2 > 0).sum())
+    return inter / union if union > 0 else 0.0
+
+
+def score_image(gt_shapes: list[dict], results: list[dict],
+                tol: float, size: tuple[int, int],
+                peri_tol: float = PERI_TOL) -> tuple[float, list[dict]]:
+    """按评分规则给一张图打分，返回（分数, 逐图形明细）。
+
+    先按轮廓 IoU 把识别结果和真值一一配对（贪心，IoU 大的先配），再逐个比名称
+    与面积、周长。"""
+    pairs: list[tuple[float, int, int]] = []
+    for gi, gt in enumerate(gt_shapes):
+        for rj, res in enumerate(results):
+            iou: float = _iou(gt["points"], res["contour"], size)
+            if iou >= MATCH_IOU:
+                pairs.append((iou, gi, rj))
+    pairs.sort(reverse=True)
+    used_gt: set[int] = set()
+    used_res: set[int] = set()
+    detail: list[dict] = []
+    for iou, gi, rj in pairs:
+        if gi in used_gt or rj in used_res:
+            continue
+        used_gt.add(gi)
+        used_res.add(rj)
+        gt, res = gt_shapes[gi], results[rj]
+        area: Optional[float] = _parse_metric(res["lines"], "面积")
+        peri: Optional[float] = _parse_metric(res["lines"], "周长")
+        area_err: Optional[float] = (abs(area - gt["area"]) / gt["area"]
+                                    if area is not None else None)
+        peri_err: Optional[float] = (abs(peri - gt["perimeter"]) / gt["perimeter"]
+                                     if peri is not None else None)
+        name_ok: bool = res["name"] == gt["name"]
+        param_ok: bool = (name_ok and area_err is not None
+                          and peri_err is not None
+                          and area_err <= tol and peri_err <= peri_tol)
+        detail.append(dict(want=gt["name"], got=res["name"], iou=iou,
+                           area_err=area_err, peri_err=peri_err,
+                           ok=param_ok))
+    matched: int = len(detail)
+    correct: int = sum(1 for d in detail if d["ok"])
+    total: int = len(gt_shapes)
+    if matched == total and correct == total:
+        score: float = 1.0
+    elif matched == total:
+        score = 0.75
+    elif matched > 0:
+        score = 0.5 * correct / matched
+    else:
+        score = 0.0
+    return score, detail
+
+
+def _fmt_err(value: Optional[float]) -> str:
+    return "没有给出" if value is None else f"{value * 100:+.1f}%"
+
+
+def report(rows: list[tuple[str, int, float, list[dict]]], mode: str,
+           seed: int, tol: float, path: str,
+           peri_tol: float = PERI_TOL) -> float:
+    """打印并保存评测报告，返回平均分。rows: (文件名, 真值数, 分数, 明细)。"""
+    total_shapes: int = sum(r[1] for r in rows)
+    average: float = sum(r[2] for r in rows) / max(len(rows), 1)
+    head: list[str] = [
+        "随机图形自动评测报告",
+        f"随机种子 {seed}  图片 {len(rows)} 张  图形 {total_shapes} 个  "
+        f"识别模式 {mode}  容限：面积 {tol * 100:.0f}%、周长 {peri_tol * 100:.0f}%",
+        f"平均分 {average:.2f} / 1.00",
+        "",
+        "逐张：",
+    ]
+    body: list[str] = []
+    for name, total, score, detail in rows:
+        matched: int = len(detail)
+        correct: int = sum(1 for d in detail if d["ok"])
+        body.append(f"  {name}  {score:.2f}   识别 {matched}/{total}   "
+                    f"参数正确 {correct}/{matched}")
+    fails: list[str] = ["", "失分明细："]
+    for name, total, score, detail in rows:
+        if score >= 1.0:
+            continue
+        for d in detail:
+            if d["ok"]:
+                continue
+            fails.append(
+                f"  {name} 真值 {d['want']} → 识别 {d['got']}"
+                f"（IoU {d['iou']:.2f}，面积 {_fmt_err(d['area_err'])}，"
+                f"周长 {_fmt_err(d['peri_err'])}）")
+        missing: int = total - len(detail)
+        if missing > 0:
+            fails.append(f"  {name} 有 {missing} 个图形没识别出来")
+    text: str = "\n".join(head + body + fails) + "\n"
+    print(text)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    return average
+
+
+def evaluate(mode: str = "stroke", seed: int = 20261226,
+             verbose: bool = False) -> float:
+    """跑一整套：逐张识别 + 评分 + 报告，返回平均分。"""
+    gt_path: str = os.path.join(DIR, "ground_truth.json")
+    if not os.path.exists(gt_path):
+        sys.exit(f"找不到真值文件 {gt_path}，先跑一次生成")
+    with open(gt_path, encoding="utf-8") as f:
+        truth: dict = json.load(f)
+    paths: list[str] = _image_files()
+    if not paths:
+        sys.exit("autotest 下没有图片，先跑一次生成（去掉 --score-only）")
+    found: dict[str, list[dict]] = run_all(paths, mode, verbose)
+    rows: list[tuple[str, int, float, list[dict]]] = []
+    for image in truth["images"]:
+        file_name: str = image["file"]
+        size: tuple[int, int] = cv2.imread(os.path.join(DIR, file_name)).shape[:2]
+        score, detail = score_image(image["shapes"], found.get(file_name, []),
+                                    float(truth["tolerance"]), size)
+        rows.append((file_name, len(image["shapes"]), score, detail))
+    return report(rows, mode, int(truth["seed"]), float(truth["tolerance"]),
+                  os.path.join(DIR, "report.txt"), PERI_TOL)
+
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="随机图形自动评测（识别阶段）")
+    parser = argparse.ArgumentParser(description="随机图形自动评测")
     parser.add_argument("-n", "--count", type=int, default=20, help="生成张数")
     parser.add_argument("-s", "--seed", type=int, default=20261226, help="随机种子")
     parser.add_argument("--score-only", action="store_true",
-                        help="复用已生成的图片与真值，只重跑识别")
+                        help="复用已生成的图片与真值，只重跑识别和评分")
     parser.add_argument("-m", "--mode", choices=("stroke", "photo", "auto"),
                         default="stroke", help="识别模式（默认 stroke：合成图是描边图形）")
     parser.add_argument("-v", "--verbose", action="store_true", help="打印每张图的识别日志")
@@ -284,10 +427,6 @@ if __name__ == "__main__":
 
     if not args.score_only:
         generate(args.count, args.seed)
-    paths = _image_files()
-    if not paths:
-        sys.exit("autotest 下没有图片，先跑一次生成（去掉 --score-only）")
-    found = run_all(paths, args.mode, args.verbose)
-    for name, results in found.items():
-        names = [r["name"] for r in results]
-        print(f"{name}: 识别 {len(results)} 个 {'/'.join(names) if names else '（无）'}")
+    evaluate(args.mode, args.seed, args.verbose)
+
+

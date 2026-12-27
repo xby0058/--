@@ -636,6 +636,38 @@ def corner_interior_angle(pts: np.ndarray, idx: int, k: int = 20) -> float:
     return 180.0 - angle_between(v1, v2)
 
 
+def detect_semicircle(pts: np.ndarray, corners: list[int],
+                      area: float) -> Optional[dict]:
+    """半圆检测：一条笔直的直径 + 一段以直径中点为圆心的半圆弧。
+
+    只要两个角点（弧的两端），拱度接近 0.5（矢高约等于半个弦长）且弧上的点
+    到弦中点距离都约等于半弦长。两条边夹成的尖角（比如三角形漏检了一个角）
+    也会出现 0.5 左右的拱度，但它到弦中点的距离差得远，会被这一步挡掉。"""
+    a, b = corners
+    chord: float = float(np.linalg.norm(pts[b] - pts[a]))
+    if chord < 16:
+        return None
+    bend_ab: float = segment_bend(pts, a, b)
+    bend_ba: float = segment_bend(pts, b, a)
+    arc_bend: float = max(bend_ab, bend_ba)
+    if abs(arc_bend - 0.5) > 0.18:
+        return None  # 不是半圆弧（更浅的是弓形，更深的是大半个圆）
+    start, end = (a, b) if bend_ab >= bend_ba else (b, a)
+    n: int = len(pts)
+    if end < start:
+        arc: np.ndarray = np.vstack([pts[start:], pts[:end + 1]])
+    else:
+        arc = pts[start:end + 1]
+    center: np.ndarray = (pts[a] + pts[b]) / 2.0
+    radius: float = chord / 2.0
+    d: np.ndarray = np.linalg.norm(arc - center, axis=1)
+    if float(np.mean(np.abs(d - radius))) / radius > 0.06:
+        return None
+    if abs(area - 0.5 * math.pi * radius * radius) / (area + 1e-9) > 0.18:
+        return None
+    return dict(center=center.tolist(), radius=radius, angle=180.0)
+
+
 def detect_sector(contour: np.ndarray, area: float) -> Optional[dict]:
     """扇形检测：边界由「两条笔直半径 + 一段弧」构成（手绘弧可能并不圆）。
 
@@ -647,6 +679,9 @@ def detect_sector(contour: np.ndarray, area: float) -> Optional[dict]:
     if len(pts) < 32:
         return None
     corners: list[int] = find_corners(pts)
+    if len(corners) == 2:
+        # 半圆：一条直径 + 一段半圆弧，等于圆心角 180° 的扇形
+        return detect_semicircle(pts, corners, area)
     if len(corners) != 3:
         return None  # 扇形必然是「圆心 + 弧的两端」三个角点
     m: int = len(corners)
@@ -884,11 +919,14 @@ def analyze_shape(points: np.ndarray, scale: Optional[float]) -> dict:
         if sector:
             r = float(sector["radius"])
             theta = float(sector["angle"])
-            arc_len: float = max(peri - 2 * r, 0.0)
+            # 半圆的两条「半径」其实是同一条直径，周长减去两条半径会偏小
+            arc_len: float = (math.pi * r if theta >= 179.0
+                              else max(peri - 2 * r, 0.0))
             return result("扇形", "扇形", [
                 f"半径 {fmt_len(r, scale)}",
                 f"圆心角 {theta:.1f}°",
-                f"弧长≈ {fmt_len(arc_len, scale)}（周长减去两条半径）",
+                f"弧长≈ {fmt_len(arc_len, scale)}"
+                + ("（半圆，半周长）" if theta >= 179.0 else "（周长减去两条半径）"),
                 f"周长 {fmt_len(peri, scale)}",
                 f"面积 {fmt_area(area, scale)}",
             ])

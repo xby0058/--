@@ -361,10 +361,13 @@ def score_image(gt_shapes: list[dict], results: list[dict],
     """按评分规则给一张图打分，返回（分数, 逐图形明细）。
 
     先按轮廓 IoU 把识别结果和真值一一配对（贪心，IoU 大的先配），再逐个比名称
-    与面积、周长。"""
+    与面积、周长。识别成「未知」的结果不参与配对：那等于没认出来，按「没识别
+    出这个图形」计分，而不是当作识别错。"""
     pairs: list[tuple[float, int, int]] = []
     for gi, gt in enumerate(gt_shapes):
         for rj, res in enumerate(results):
+            if res["name"] == "未知":
+                continue    # 认不出来只标「未知」，不算识别出来
             iou: float = _iou(gt["points"], res["contour"], size)
             if iou >= MATCH_IOU:
                 pairs.append((iou, gi, rj))

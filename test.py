@@ -1048,6 +1048,19 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
     def result(name: str, group: str, lines: list[str]) -> dict:
         return dict(name=name, group=group, lines=lines, contour=points)
 
+    def unknown_result() -> dict:
+        """认不出来的图形：统一报「未知」（标注图里用灰色），尺寸照常给出。
+
+        形状名识别不了不等于量不出来：轮廓是闭合的，面积和周长总能算，只是
+        没法说清它叫什么，所以照样把这两个数报出来供参考。"""
+        if area <= 0 or peri <= 0:
+            return result("未知", "未知", ["面积/周长无法测量（轮廓退化）"])
+        return result("未知", "未知", [
+            f"周长≈ {fmt_len(peri, scale)}",
+            f"面积≈ {fmt_area(area, scale)}",
+            "说明 形状无法归类，尺寸按轮廓实测",
+        ])
+
     # 1) 圆 / 椭圆
     if solidity > 0.92 and circularity > 0.72:
         # 用平滑后的浮点轮廓而不是取整后的轮廓：小物体（圆径只有几十像素）上
@@ -1066,7 +1079,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                 ell_err: float = (_ellipse_fit_error(contour)
                                   * math.sqrt(area / math.pi))
                 if poly_err < 0.8 * ell_err:
-                    name = "其他"
+                    name = ""  # 折线更贴：不是圆/椭圆，交给后面的多边形分支
         if name == "圆形":
             moments = cv2.moments(contour)
             if moments["m00"] > 0:
@@ -1116,12 +1129,9 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                 f"面积 {fmt_area(area, scale)}",
             ])
 
-    # 3) 明显凹陷且不是扇形 → 其他
+    # 3) 明显凹陷且不是扇形 → 未知
     if solidity < 0.85:
-        return result("其他", "其他", [
-            f"周长 {fmt_len(peri, scale)}",
-            f"面积 {fmt_area(area, scale)}",
-        ])
+        return unknown_result()
 
     # 4) 多边形：按顶点数细分，n<8 报 n 边形
     #    照片模式下实物有圆角、有透视：先试「细长长方形」，再用较宽的共线
@@ -1162,10 +1172,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
     # 照片模式下多边形对不上轮廓（残差超过物体尺度的 4.5%）就别硬套形状名：
     # 照片里这种「轮廓」多半是两道弯曲边界夹出的缝、树叶围出的天空
     if photo and resid > 0.045 and n_vertices <= 4:
-        return result("其他", "其他", [
-            f"周长 {fmt_len(peri, scale)}",
-            f"面积 {fmt_area(area, scale)}",
-        ])
+        return unknown_result()
 
     if n_vertices == 3:
         angles: list[float] = interior_angles(verts)
@@ -1203,10 +1210,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
             poly_err: float = _polyline_distance(points, verts)
             ell_err: float = _ellipse_fit_error(contour) * math.sqrt(area / math.pi)
             if poly_err > 1.5 * ell_err:
-                return result("其他", "其他", [
-                    f"周长 {fmt_len(peri, scale)}",
-                    f"面积 {fmt_area(area, scale)}",
-                ])
+                return unknown_result()
         if max(sides) / (min(sides) + 1e-9) > 3.5:
             # 边长悬殊到这个程度，基本是几条笔画在交叉点串错了拼出来的假多边形
             if photo:
@@ -1246,10 +1250,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                         f"周长 {fmt_len(peri, scale)}",
                         f"面积 {fmt_area(area, scale)}",
                     ])
-            return result("其他", "其他", [
-                f"周长 {fmt_len(peri, scale)}",
-                f"面积 {fmt_area(area, scale)}",
-            ])
+            return unknown_result()
         name = ["", "", "", "三角形", "四边形", "五边形", "六边形", "七边形",
                 "八边形"][n_vertices]
         angles = interior_angles(verts)
@@ -1261,10 +1262,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
             f"面积 {fmt_area(area, scale)}",
         ])
 
-    return result("其他", "其他", [
-        f"周长 {fmt_len(peri, scale)}",
-        f"面积 {fmt_area(area, scale)}",
-    ])
+    return unknown_result()
 
 
 # ============================ 可视化 ============================
@@ -1276,7 +1274,7 @@ GROUP_COLORS: dict[str, tuple[int, int, int]] = {
     "椭圆": (255, 0, 200),
     "扇形": (0, 140, 255),
     "多边形": (200, 90, 0),
-    "其他": (120, 120, 120),
+    "未知": (120, 120, 120),
 }
 
 
@@ -2267,6 +2265,14 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
     return shapes
 
 
+def _named(results: list[dict]) -> list[dict]:
+    """只挑出真正认出了形状名的结果（不含「未知」）。
+
+    「未知」在 auto 模式里用来判断哪条识别路线走通了：全是未知说明这条路
+    没认出任何图形，不能算作「有结果」。"""
+    return [res for res in results if res["name"] != "未知"]
+
+
 def print_report(results: list[dict], scale: Optional[float]) -> None:
     print("--- 识别结果 ---")
     if scale:
@@ -2307,7 +2313,7 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
         print("提示：未指定 --px-per-cm 且未显示窗口，尺寸将以像素为单位输出。")
 
     # 3. 拆分笔画，得到每个图形自己的闭合轮廓，再逐个识别
-    #    无法归类的图形不参与输出，直接丢弃
+    #    认不出来的图形也保留，标成「未知」（灰色），面积、周长照样给
     #    手绘笔迹和实物照片是两类问题：笔迹细、要拆笔画；照片里物体是一大块
     #    色块。auto 用「照片模式能不能找到占画面 6% 以上的物体」来区分；照片里
     #    一堆小物件（贴纸墙、货架）单个都不到 6%，但笔迹那边一个都拆不出来，
@@ -2317,22 +2323,21 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
     stroke_results: list[dict] = []
     if mode in ("auto", "stroke"):
         loops = find_shape_loops(img, min_area_ratio=min_area_ratio)
-        stroke_results = [res for res in
-                          (analyze_shape(pts, scale) for pts in loops)
-                          if res["name"] != "其他"]
+        stroke_results = [analyze_shape(pts, scale) for pts in loops]
     photo_results: list[dict] = []
     photo_is_photo: bool = False
     if mode in ("auto", "photo"):
         photo_loops = find_photo_shapes(img, min_area_ratio=min_area_ratio)
-        photo_results = [res for res in
-                         (analyze_shape(pts, scale, photo=True) for pts in photo_loops)
-                         if res["name"] != "其他"]
+        photo_results = [analyze_shape(pts, scale, photo=True)
+                         for pts in photo_loops]
         photo_is_photo = any(
             abs(cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)))
             > img_area * 0.06 for pts in photo_loops)
+    # 选模式只看真正认出来的图形个数：全是「未知」的一边说明这条路没走通
     if mode == "photo" or (mode == "auto"
-                           and (photo_is_photo or not stroke_results
-                                or len(photo_results) >= 2 * len(stroke_results))):
+                           and (photo_is_photo or not _named(stroke_results)
+                                or len(_named(photo_results))
+                                >= 2 * len(_named(stroke_results)))):
         results = photo_results
     else:
         results = stroke_results

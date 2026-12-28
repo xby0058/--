@@ -2075,6 +2075,31 @@ def _dense_edge_shapes(small: np.ndarray, grad: np.ndarray,
         if bw > w * 0.85 and bh > h * 0.85:
             continue
         comp: np.ndarray = _fill_mask_holes((labels == i).astype(np.uint8) * 255)
+        if _overexposed_fraction(small, comp) > 0.08:
+            # 亮着的灯具：灯罩本体是方形，但光晕射线也是细密高梯度线，被这
+            # 条路线连成一大块，轮廓被射线拉成长条/尖角（9.jpg 的两盏方灯）。
+            # 先用大一点的椭圆核做开运算，细射线直接被剥掉；剥完剩下的灯罩
+            # 本体按最小外接矩形量外框——实物有圆角和透视，矩形拟合比逐点
+            # 多边形更接近人工标注的外框（和 _long_thin_rect 是同一思路）。
+            radius: int = int(round(0.10 * min(bw, bh)))
+            opened: np.ndarray = cv2.morphologyEx(
+                comp, cv2.MORPH_OPEN,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                          (2 * radius + 1, 2 * radius + 1)))
+            if opened.any():
+                opened = _keep_main_part(opened, comp)
+                ys, xs = np.nonzero(opened)
+                rect = cv2.minAreaRect(
+                    np.column_stack([xs, ys]).astype(np.float32))
+                (_, (rw, rh), _) = rect
+                rect_area: float = float(rw * rh)
+                body_area: float = float((opened > 0).sum())
+                if (rect_area >= area_img * min_ratio and rect_area > 0
+                        and 0.60 <= body_area / rect_area
+                        and max(rw, rh) / (min(rw, rh) + 1e-9) < 2.5):
+                    shapes.append(cv2.boxPoints(rect).astype(np.float32))
+                    continue
+                comp = opened
         contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
                                        cv2.CHAIN_APPROX_NONE)
         if not contours:

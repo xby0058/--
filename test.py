@@ -2619,6 +2619,190 @@ def _drop_attached_regions(color_shapes: list[np.ndarray],
     return kept
 
 
+def _panel_rectangle(small: np.ndarray,
+                     shape: np.ndarray) -> Optional[np.ndarray]:
+    """从一块大到认不出形状的色块里找出它表面上边缘笔直的矩形面板。
+
+    同色路线圈住的是「整块物体」：12.jpg 的垃圾桶整片深色被圈成一大块，
+    但真正像图形的部分是正面那两块带门缝的双门面板，外框四边是笔直的横竖
+    线。这里先找横/竖直线段候选，再挑「四条边都有边缘支撑、又基本落在色块
+    里面」的最大矩形——色块顶上的拱形棚顶、侧边的栏杆都落在矩形外，不会被
+    并进来。只对占画面 8% 以上、又认不出类别的色块调用（12.jpg 的垃圾桶），
+    普通物体的同色块仍走原来的轮廓判定。"""
+    h, w = small.shape[:2]
+    pts: np.ndarray = shape.reshape(-1, 1, 2).astype(np.int32)
+    x0, y0, bw, bh = cv2.boundingRect(pts)
+    fill: np.ndarray = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(fill, [pts], 255)
+    shape_area: float = float((fill > 0).sum())
+    if shape_area < 0.08 * h * w:
+        return None
+    gray: np.ndarray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    edges: np.ndarray = cv2.Canny(
+        cv2.GaussianBlur(gray, (5, 5), 0), 20, 60)
+    lines = cv2.HoughLinesP(
+        edges, 1, np.pi / 180, threshold=25,
+        minLineLength=max(15, int(0.08 * min(bw, bh))), maxLineGap=8)
+    if lines is None:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for x1, y1, x2, y2 in lines.reshape(-1, 4):
+        length: float = math.hypot(x2 - x1, y2 - y1)
+        ang: float = abs(math.degrees(math.atan2(y2 - y1, x2 - x1)))
+        if 78.0 <= ang <= 102.0 and length >= 0.20 * bh:
+            mx: float = (x1 + x2) / 2.0
+            if x0 - 3 <= mx <= x0 + bw + 3:
+                xs.append(mx)
+        elif (ang <= 12.0 or ang >= 168.0) and length >= 0.12 * bw:
+            my: float = (y1 + y2) / 2.0
+            if y0 - 3 <= my <= y0 + bh + 3:
+                ys.append(my)
+
+    def cluster(vals: list[float]) -> list[float]:
+        vals = sorted(vals)
+        groups: list[list[float]] = []
+        for v in vals:
+            if not groups or v - groups[-1][-1] > 4.0:
+                groups.append([v])
+            else:
+                groups[-1].append(v)
+        return [float(np.mean(g)) for g in groups]
+
+    xs = cluster(xs)
+    ys = cluster(ys)
+    if len(xs) < 2 or len(ys) < 2:
+        return None
+    # 每条候选边的边缘支撑前缀和：边上有多少比例的像素真正踩在边缘上
+    vpref: dict[float, np.ndarray] = {}
+    for x in xs:
+        xi: int = int(round(x))
+        band: np.ndarray = (edges[:, max(0, xi - 2):min(w, xi + 3)]
+                            .max(axis=1) > 0).astype(np.int32)
+        vpref[x] = np.concatenate([[0], np.cumsum(band)])
+    hpref: dict[float, np.ndarray] = {}
+    for y in ys:
+        yi: int = int(round(y))
+        band = (edges[max(0, yi - 2):min(h, yi + 3), :]
+                .max(axis=0) > 0).astype(np.int32)
+        hpref[y] = np.concatenate([[0], np.cumsum(band)])
+    fill_int: np.ndarray = cv2.integral((fill > 0).astype(np.uint8))
+    best: Optional[list[float]] = None
+    best_area: float = 0.0
+    for i, xL in enumerate(xs):
+        for xR in xs[i + 1:]:
+            if xR - xL < 0.35 * bw:
+                continue
+            for j, yT in enumerate(ys):
+                for yB in ys[j + 1:]:
+                    if yB - yT < 0.35 * bh:
+                        continue
+                    area: float = (xR - xL) * (yB - yT)
+                    if area <= best_area or area < 0.5 * shape_area:
+                        continue
+                    ix0, ix1 = int(round(xL)), int(round(xR))
+                    iy0, iy1 = int(round(yT)), int(round(yB))
+                    if ix0 < 0 or iy0 < 0 or ix1 >= w or iy1 >= h:
+                        continue
+                    total: int = (ix1 - ix0) * (iy1 - iy0)
+                    if total <= 0:
+                        continue
+                    inside: float = float(
+                        fill_int[iy1, ix1] - fill_int[iy0, ix1]
+                        - fill_int[iy1, ix0] + fill_int[iy0, ix0])
+                    if inside < 0.85 * total:
+                        continue  # 矩形伸出了色块：把棚顶/栏杆圈进来了
+                    cover: list[float] = [
+                        float(vpref[xL][iy1] - vpref[xL][iy0])
+                        / (iy1 - iy0 + 1e-9),
+                        float(vpref[xR][iy1] - vpref[xR][iy0])
+                        / (iy1 - iy0 + 1e-9),
+                        float(hpref[yT][ix1] - hpref[yT][ix0])
+                        / (ix1 - ix0 + 1e-9),
+                        float(hpref[yB][ix1] - hpref[yB][ix0])
+                        / (ix1 - ix0 + 1e-9),
+                    ]
+                    if min(cover) < 0.25:
+                        continue
+                    best = [xL, yT, xR, yB]
+                    best_area = area
+    if best is None:
+        return None
+    xL, yT, xR, yB = best
+    return np.array([[xL, yT], [xR, yT], [xR, yB], [xL, yB]], np.float32)
+
+
+def _panel_detail_shapes(small: np.ndarray, lab: np.ndarray,
+                         panels: list[np.ndarray],
+                         occupied: list[np.ndarray],
+                         min_ratio: float) -> list[np.ndarray]:
+    """恢复面板上的高亮印刷区（标志、文字），一组碎片算一个整体标志区域。
+
+    白色回收标志和下面一行文字在深色桶门上各自面积都不大，同色路线会按
+    颜色把它们拆成若干碎块、又因为每块都小于最小面积而丢掉。面板本身已经
+    被识别出来时，问题就简单了：这块深色面板上「比面板亮一大截」的像素
+    就是印刷区，连在一起的一组（标志 + 文字）本来就是一个标志区域。取这组
+    像素的最小外接矩形报成长方形——标志的外框；圆形/椭圆这类本身就认得出
+    的细节仍按原轮廓报，不强行拉成矩形。"""
+    area_img: float = float(small.shape[0] * small.shape[1])
+    min_area: float = area_img * min_ratio
+    L: np.ndarray = lab[:, :, 0]
+    occupied_masks: list[np.ndarray] = []
+    for other in occupied:
+        m: np.ndarray = np.zeros(small.shape[:2], np.uint8)
+        cv2.drawContours(m, [other.reshape(-1, 1, 2).astype(np.int32)],
+                         -1, 255, -1)
+        occupied_masks.append(m)
+    out: list[np.ndarray] = []
+    for panel in panels:
+        ppts: np.ndarray = panel.reshape(-1, 1, 2).astype(np.int32)
+        x, y, bw, bh = cv2.boundingRect(ppts)
+        panel_mask: np.ndarray = np.zeros(small.shape[:2], np.uint8)
+        cv2.drawContours(panel_mask, [ppts], -1, 255, -1)
+        inset: int = max(2, int(round(0.025 * min(bw, bh))))
+        panel_mask = cv2.erode(
+            panel_mask,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                      (2 * inset + 1, 2 * inset + 1)))
+        if not panel_mask.any():
+            continue
+        inside: np.ndarray = panel_mask > 0
+        level: float = float(np.median(L[inside])) + 35.0
+        detail: np.ndarray = ((L > level) & inside).astype(np.uint8) * 255
+        detail = cv2.morphologyEx(
+            detail, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            detail, connectivity=8)
+        for i in range(1, num):
+            area: float = float(stats[i, cv2.CC_STAT_AREA])
+            if area < min_area:
+                continue
+            comp: np.ndarray = (labels == i).astype(np.uint8) * 255
+            if any(float(((comp > 0) & (m > 0)).sum()) >= 0.5 * area
+                   for m in occupied_masks):
+                continue  # 已经被别的识别结果圈住（右侧白标牌），不重复报
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_NONE)
+            if not contours:
+                continue
+            contour: np.ndarray = _smooth_contour(
+                max(contours, key=cv2.contourArea), sigma_frac=0.02)
+            group: str = analyze_shape(contour, None, photo=True)["group"]
+            if group == "未知":
+                # 标志由图形和文字拼成，逐点轮廓认不出类别，按最小外接矩形
+                # 报整块标志区域；矩形填充率太低说明只是几笔散线，别硬套
+                ys, xs = np.nonzero(comp)
+                rect = cv2.minAreaRect(
+                    np.column_stack([xs, ys]).astype(np.float32))
+                (_, (rw, rh), _) = rect
+                if (rw * rh > 0 and area / (rw * rh) >= 0.60
+                        and max(rw, rh) / (min(rw, rh) + 1e-9) < 3.0):
+                    contour = cv2.boxPoints(rect).astype(np.float32)
+            out.append(contour)
+    return out
+
+
 def _solid_blob_shapes(gray: np.ndarray, min_ratio: float
                        ) -> list[np.ndarray]:
     """白底上的实心深色图形（涂黑、印刷剪影）直接按连通域取外轮廓。
@@ -2763,7 +2947,29 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                                                           min_ratio)
     color_shapes = _drop_attached_regions(color_shapes, shapes,
                                           small.shape[:2])
-    shapes += _drop_fake_photo_shapes(small, grad, color_shapes)
+    color_shapes = _drop_fake_photo_shapes(small, grad, color_shapes)
+    # 大块又认不出类别的色块里，若藏着一块边缘笔直的矩形面板（12.jpg 垃圾桶
+    # 的双门面板），用面板外框替换这块乱七八糟的轮廓；再把面板上亮于底色的
+    # 印刷标志恢复出来（左侧回收标志和文字算一个整体标志区域）。
+    panels: list[np.ndarray] = []
+    rest_colors: list[np.ndarray] = []
+    for cs in color_shapes:
+        area_img: float = float(small.shape[0] * small.shape[1])
+        if (abs(cv2.contourArea(cs.reshape(-1, 1, 2).astype(np.int32)))
+                >= 0.08 * area_img
+                and analyze_shape(cs, None, photo=True)["group"] == "未知"):
+            rect = _panel_rectangle(small, cs)
+            if rect is not None:
+                panels.append(rect)
+                continue
+        rest_colors.append(cs)
+    panels = _drop_fake_photo_shapes(small, grad, panels)
+    details: list[np.ndarray] = []
+    if panels:
+        details = _panel_detail_shapes(small, lab, panels,
+                                       shapes + rest_colors, min_ratio)
+        details = _drop_fake_photo_shapes(small, grad, details)
+    shapes += rest_colors + panels + details
     shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
     shapes.sort(key=lambda p: -abs(cv2.contourArea(
         p.reshape(-1, 1, 2).astype(np.int32))))

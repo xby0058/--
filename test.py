@@ -2183,6 +2183,403 @@ def _saturated_color_mask(lab: np.ndarray) -> np.ndarray:
                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
 
 
+# ============================ 照片模式：同色区域归并成图形 ============================
+
+def _lab_bg_color(lab: np.ndarray) -> np.ndarray:
+    """画面最外一圈像素的 Lab 中位颜色，作为整幅背景的颜色模型。
+
+    颜色路线把「离背景色足够远的同色块」当图形候选：照片里画面边缘几乎
+    一定是桌面、墙面或天空，拿它的中位数当背景色，什么颜色算背景就能随
+    每张照片的拍摄条件自适应（和 _photo_background_cues 用边框估亮度、
+    彩度阈值是同一个思路，这里要的是完整的颜色向量）。"""
+    h, w = lab.shape[:2]
+    band: int = max(3, int(0.015 * min(h, w)))
+    ring: np.ndarray = np.zeros((h, w), bool)
+    ring[:band, :] = True
+    ring[-band:, :] = True
+    ring[:, :band] = True
+    ring[:, -band:] = True
+    return np.asarray(np.median(lab[ring], axis=0), np.float64)
+
+
+def _same_material(c1: np.ndarray, c2: np.ndarray, l_tol: float = 105.0,
+                   chroma_tol: float = 26.0) -> bool:
+    """两种主色是不是同一材质：色度几乎一样、亮度差在光照渐变范围内。
+
+    k 均值常把同一个物体按受光面/背光面拆成两个颜色簇（亮绿 + 暗绿），
+    色度相同、只是亮度差了一截；这类直接相邻的块应当并回同一个图形，否则
+    圆润的塑料盒会被高光线切成两半。黑与白虽然色度都接近 0，亮度却差 200
+    以上，不会被误判成同一材质。"""
+    return bool(abs(float(c1[0]) - float(c2[0])) <= l_tol
+               and math.hypot(float(c1[1]) - float(c2[1]),
+                              float(c1[2]) - float(c2[2])) <= chroma_tol)
+
+
+def _dominant_shape_colors(lab: np.ndarray, bg: np.ndarray,
+                           min_pixels: int) -> list[dict]:
+    """k 均值找主色，留下能当图形候选的（占比够大、离背景色够远）。
+
+    每个候选色带一个吸收半径：物体表面的明暗渐变、轻微反光都要落在半径
+    内，图形才不会被照度不均切成碎片；半径同时受「到背景色的距离」约束，
+    保证同色掩码不会顺着相近的颜色长进背景里。"""
+    sample: np.ndarray = lab[::2, ::2].reshape(-1, 3).astype(np.float32)
+    k: int = 8
+    if len(sample) < 10 * k:
+        k = max(2, len(sample) // 10)
+    if k < 2:
+        return []
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
+    _, labels, centers = cv2.kmeans(sample, k, None, criteria, 3,
+                                    cv2.KMEANS_PP_CENTERS)
+    labels = labels.ravel()
+    order: list[int] = sorted(
+        range(k), key=lambda i: -int(np.count_nonzero(labels == i)))
+    picked: list[dict] = []
+    for i in order:
+        member: np.ndarray = sample[labels == i]
+        if len(member) < min_pixels:
+            continue
+        center: np.ndarray = centers[i].astype(np.float64)
+        if any(np.linalg.norm(center - p["color"]) < 14.0 for p in picked):
+            continue  # 和已选主色几乎重合（k 切偏了），只留一个
+        d_bg: float = float(np.linalg.norm(center - bg))
+        if d_bg < 38.0:
+            continue  # 与背景色分不开：桌面的阴影、木纹的深浅都算背景
+        # 灰色簇对灰色背景：两边都不带颜色，只是同一块表面的照度、纹理差
+        # （暗木桌上的划痕反光、纸面的阴影渐变），不构成「另一种颜色」。
+        # 只有亮度差出 90 以上的（白纸压在深色桌上）才算独立的东西
+        chroma_c: float = math.hypot(float(center[1]) - 128.0,
+                                     float(center[2]) - 128.0)
+        chroma_bg: float = math.hypot(float(bg[1]) - 128.0,
+                                      float(bg[2]) - 128.0)
+        if chroma_c < 22.0 and chroma_bg < 22.0 \
+                and abs(float(center[0]) - float(bg[0])) < 90.0:
+            continue
+        spread: float = float(np.percentile(
+            np.linalg.norm(member - center, axis=1), 95))
+        radius: float = float(np.clip(1.5 * spread, 12.0, min(50.0, 0.55 * d_bg)))
+        picked.append(dict(color=center, radius=radius))
+    return picked
+
+
+def _color_grad(lab: np.ndarray) -> np.ndarray:
+    """Lab 三通道各自的 Sobel 梯度幅值取最大：等亮度但不同色的边界也看得见。
+
+    find_photo_shapes 里的 grad 只算亮度通道，白贴纸贴在黄底上这类「亮度
+    一样、颜色不同」的边界在亮度梯度图上几乎不可见；颜色路线恰恰要靠
+    这种边界确认色块是真有边，所以 a、b 通道也要算一遍。"""
+    mags: list[np.ndarray] = []
+    for ch in range(3):
+        mags.append(cv2.magnitude(
+            cv2.Sobel(lab[:, :, ch], cv2.CV_32F, 1, 0, ksize=3),
+            cv2.Sobel(lab[:, :, ch], cv2.CV_32F, 0, 1, ksize=3)))
+    return np.maximum(np.maximum(mags[0], mags[1]), mags[2])
+
+
+def _color_region_fragments(lab: np.ndarray, colors: list[dict],
+                            frag_min: float) -> list[dict]:
+    """每个候选颜色取「离它最近且在吸收半径内」的像素，拆成连通块。
+
+    像素归属于距离最近的主色（而不是每个颜色各画各的掩码），几种颜色
+    的块就不会互相重叠、重复报图形。"""
+    h, w = lab.shape[:2]
+    best: np.ndarray = np.full((h, w), np.inf, np.float32)
+    best_idx: np.ndarray = np.zeros((h, w), np.int32)
+    for i, c in enumerate(colors):
+        d: np.ndarray = np.linalg.norm(
+            lab - c["color"].astype(np.float32), axis=2)
+        closer: np.ndarray = d < best
+        best[closer] = d[closer]
+        best_idx[closer] = i
+    radii: np.ndarray = np.array([c["radius"] for c in colors], np.float32)
+    labmap: np.ndarray = np.where(best < radii[best_idx], best_idx + 1, 0)
+    labmap = labmap.astype(np.uint8)
+    fragments: list[dict] = []
+    for i in range(len(colors)):
+        comp_mask: np.ndarray = (labmap == i + 1).astype(np.uint8) * 255
+        comp_mask = cv2.morphologyEx(
+            comp_mask, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            comp_mask, connectivity=8)
+        for j in range(1, num):
+            if stats[j, cv2.CC_STAT_AREA] < frag_min:
+                continue
+            fragments.append(dict(
+                color=i, mask=(labels == j).astype(np.uint8) * 255,
+                area=float(stats[j, cv2.CC_STAT_AREA])))
+    return fragments
+
+
+def _is_color_glow(img: np.ndarray, grad_c: np.ndarray,
+                   mask: np.ndarray) -> bool:
+    """这片同色区域是不是灯发出的彩色光斑，而不是鲜艳的实物。
+
+    _is_light_source 是给回退路线用的：只要求「亮得发色 + 光斑内部平滑」。
+    同色路线按颜色圈地，圈出来的常是颜色鲜艳的实物本身（亮黄的铁盒盖：
+    三通道 245/225/90，也满足亮得发色、盖面上大片平滑），再套那两条会
+    把真盖子当灯扔掉。灯的光斑还有一条实物给不出来的特征：至少一个通道
+    整片顶到量程顶（250 以上）——灯的亮度是溢出的，颜料的艳是有限的。"""
+    body: np.ndarray = mask > 0
+    if body.sum() < 50:
+        return False
+    px: np.ndarray = img[body].astype(np.int16)
+    high: np.ndarray = px.max(axis=1)
+    low: np.ndarray = px.min(axis=1)
+    colored: float = float(((high >= 240) & (high - low >= 40)).mean())
+    if colored < 0.08:
+        return False
+    if float((high >= 250).mean()) < 0.40:
+        return False
+    core: np.ndarray = cv2.erode(
+        (mask > 0).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+    return bool(core.any()) and float(grad_c[core].mean()) < 20.0
+
+
+def _fragment_nested(inner: dict, outer: dict) -> bool:
+    """一块是不是嵌在另一块的洞里（补洞的不是拆开的）。
+
+    黄圆盖坐在浅棕托盘的凹槽里：托盘的色块被盖子挖出一个洞，盖子恰好
+    把洞补上。Lab 里棕色本来就是「暗一档的黄」，两者色度几乎一样，按
+    同材质判据会被误归并成一个图形——但托盘的外轮廓圈着盖子、两者互
+    不相连，这种嵌套关系说明它们是叠放的两个物体。受光不均拆开的明暗
+    块只沿接缝相连，互不包含。"""
+    filled: np.ndarray = _fill_mask_holes(outer["mask"])
+    inner_pixels: float = float((inner["mask"] > 0).sum())
+    if inner_pixels <= 0:
+        return False
+    overlap: float = float(((inner["mask"] > 0) & (filled > 0)).sum())
+    return overlap >= 0.85 * inner_pixels
+
+
+def _color_region_shapes(small: np.ndarray, lab: np.ndarray, grad: np.ndarray,
+                         min_ratio: float) -> list[np.ndarray]:
+    """同色区域路线：把「同一种颜色」当独立线索，同色相连或同色的多块
+    区域归并成一个图形。
+
+    亮度/彩度阈值分割只认「比背景亮或比背景鲜艳」的物体：黄圆盖嵌在浅棕
+    托盘里、白眼球嵌在黑眼眶里，和背景谁也不比谁亮，阈值分割只能把它们
+    连成托盘的外轮廓。颜色路线不看亮暗，直接按颜色圈地：k 均值找出占比
+    够大、离背景色够远的主色，同色连通块就是图形候选；同色多块区域按
+    「缝隙里是别的颜色（遮挡物）还是背景色（只是并排摆放）」决定要不要
+    归并回一个图形——被遮挡拆开的碎块归并，并排的同色物体不归并；受光
+    不均被拆开的同材质明暗块（同色度、亮度差一截）也归并。"""
+    area_img: float = float(lab.shape[0] * lab.shape[1])
+    min_area: float = area_img * min_ratio
+    bg: np.ndarray = _lab_bg_color(lab)
+    # 采样是隔行隔列抽的，样本数约为像素数的 1/4，门槛要换算回样本尺度
+    colors: list[dict] = _dominant_shape_colors(
+        lab, bg, min_pixels=max(400.0, 0.5 * min_area / 4.0))
+    if not colors:
+        return []
+    # 比最小图形面积小得多的碎块单独够不成图形，但可以是遮挡拆开的残片
+    frag_min: float = max(150.0, 0.18 * min_area)
+    fragments: list[dict] = _color_region_fragments(lab, colors, frag_min)
+    if not fragments:
+        return []
+    grad_c: np.ndarray = _color_grad(lab)
+
+    # ---- 同色/同材质的相邻块归并（并查集） ----
+    n: int = len(fragments)
+    parent: list[int] = list(range(n))
+    pair_gap: dict[int, float] = {}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    dists: list[np.ndarray] = [
+        cv2.distanceTransform((f["mask"] == 0).astype(np.uint8),
+                              cv2.DIST_L2, 3)
+        for f in fragments]
+    for a in range(n):
+        for b in range(a + 1, n):
+            fa, fb = fragments[a], fragments[b]
+            gap: float = float(dists[a][fb["mask"] > 0].min())
+            same_color: bool = fa["color"] == fb["color"]
+            if same_color:
+                # 同色：间隙按块的大小放宽——遮挡物通常比被挡的图形小一截；
+                # 大小差出 12 倍以上的两块不会是一个图形被拆开的（大块旁边
+                # 的反光碎屑、高光斑不该把大块拖进归并）
+                if min(fa["area"], fb["area"]) < 0.08 * max(fa["area"],
+                                                            fb["area"]):
+                    continue
+                limit: float = max(9.0, 0.30 * math.sqrt(min(fa["area"],
+                                                             fb["area"])))
+            elif _same_material(colors[fa["color"]]["color"],
+                                colors[fb["color"]]["color"]):
+                limit = 4.0  # 同材质明暗块：只接「直接相邻」的，远了就不是一块了
+            else:
+                continue
+            if gap > limit:
+                continue
+            # 一块嵌在另一块的洞里（黄圆盖坐在浅棕托盘的凹槽里、卡纸的圆窗）
+            # 是两个物体叠放，不是一个物体被拆开，不归并。受光不均拆开的
+            # 明暗块沿接缝相连，互不包含
+            if _fragment_nested(fa, fb) or _fragment_nested(fb, fa):
+                continue
+            if same_color or gap > 1.5:
+                # 缝隙桥接带：到两块都足够近、又不属于任何一块的像素。缝隙里
+                # 是别的颜色（遮挡物）才归并；露出来的是背景色，说明两块只是
+                # 并排放在桌面上，不是一个图形被拆开了
+                bridge: np.ndarray = ((dists[a] <= gap + 2.0)
+                                      & (dists[b] <= gap + 2.0)
+                                      & (fa["mask"] == 0) & (fb["mask"] == 0))
+                if not bridge.any():
+                    continue
+                bridge_color: np.ndarray = np.median(lab[bridge], axis=0)
+                if float(np.linalg.norm(bridge_color - bg)) < 28.0:
+                    continue
+            # 直接相邻（gap≈1）的同材质明暗块没有缝隙可查：接缝两侧本来
+            # 就是同一个物体受光不均的两面，直接并回一个图形
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+                pair_gap[ra] = max(pair_gap.get(ra, 0.0),
+                                  pair_gap.pop(rb, 0.0), gap)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    shapes: list[np.ndarray] = []
+
+    def try_shape(members: list[int], close_gap: float) -> None:
+        """一组块合成一个候选：过得了全部关口就把轮廓收进 shapes。"""
+        union: np.ndarray = fragments[members[0]]["mask"].copy()
+        for m in members[1:]:
+            union |= fragments[m]["mask"]
+        raw_pixels: float = float((union > 0).sum())
+        if len(members) == 1:
+            # 空心描边环（手绘轮廓、印刷边框）同色相连也围不成实心图形：
+            # 块自身的像素占外轮廓围成面积的比例太低就跳过，仍归笔迹管线
+            contours, _ = cv2.findContours(union, cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_NONE)
+            if not contours:
+                return
+            enclosed: float = abs(cv2.contourArea(
+                max(contours, key=cv2.contourArea))) + 1e-9
+            if raw_pixels / enclosed < 0.40:
+                return
+        else:
+            # 归并块：碎片合起来应当还是紧凑的一团（被咬掉一块的圆仍占
+            # 凸包的绝大部分；散落一桌的同色小物并起来空隙很大）
+            m_contours, _ = cv2.findContours(union, cv2.RETR_EXTERNAL,
+                                            cv2.CHAIN_APPROX_NONE)
+            if not m_contours:
+                return
+            hull_area: float = abs(cv2.contourArea(cv2.convexHull(
+                np.vstack(m_contours)))) + 1e-9
+            if len(members) > 4 or raw_pixels / hull_area < 0.50 \
+                    or hull_area > 0.50 * area_img:
+                return
+            # 按最大的缝隙做闭运算，把遮挡物咬开的口子桥接回一个整体
+            k: int = int(min(61, max(5, 2 * math.ceil(close_gap) + 1)))
+            union = cv2.morphologyEx(
+                union, cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+        comp: np.ndarray = _fill_mask_holes(union)
+        if float((comp > 0).sum()) < min_area:
+            return
+        if _is_color_glow(small, grad_c, comp):
+            return  # 发着彩色光、光斑内部又平滑的：灯芯光晕，不是能测边的实物
+        if _is_surface_glare(comp, lab, grad):
+            return  # 台面/木纹上的反光斑：比周围亮一截但彩度一样、边又软
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                       cv2.CHAIN_APPROX_NONE)
+        if not contours:
+            return
+        contour: np.ndarray = max(contours, key=cv2.contourArea)
+        edge_band: np.ndarray = np.zeros_like(comp)
+        cv2.polylines(edge_band, [contour], True, 255, 3)
+        if float(grad_c[edge_band > 0].mean()) < 30.0:
+            return  # 边界上没有颜色差：只是照度渐变切出来的色块
+        # 最后再验一次实心度：k 均值按亮度拆物体时，两块物体的碎片会交错
+        # 连成月牙形、回旋镖形的怪轮廓，实心度低得离谱的不是图形
+        solidity: float = abs(cv2.contourArea(contour)) / (
+            abs(cv2.contourArea(cv2.convexHull(contour))) + 1e-9)
+        if solidity < 0.55:
+            return
+        # 贴着画面边缘的色块是被画面裁了一半的东西，形状本身已不可考
+        # （桌面沿、墙沿、伸出画面的立柱），不按图形报
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if x <= 2 or y <= 2 or x + bw >= comp.shape[1] - 2 \
+                or y + bh >= comp.shape[0] - 2:
+            return
+        shapes.append(_smooth_contour(contour))
+
+    for root, members in groups.items():
+        if len(members) == 1:
+            try_shape(members, 0.0)
+            continue
+        # 先按归并块试；归并不成立（合起来不紧凑、块数太多）时退回逐块
+        # 单独成图，别让一个坏的归并把本来好好的单块也搭进去
+        union: np.ndarray = fragments[members[0]]["mask"].copy()
+        for m in members[1:]:
+            union |= fragments[m]["mask"]
+        m_contours, _ = cv2.findContours(union, cv2.RETR_EXTERNAL,
+                                        cv2.CHAIN_APPROX_NONE)
+        compact: bool = False
+        if m_contours:
+            hull_area: float = abs(cv2.contourArea(cv2.convexHull(
+                np.vstack(m_contours)))) + 1e-9
+            compact = (len(members) <= 4
+                       and float((union > 0).sum()) / hull_area >= 0.50
+                       and hull_area <= 0.50 * area_img)
+        if compact:
+            try_shape(members, pair_gap.get(root, 0.0))
+        else:
+            for m in members:
+                try_shape([m], 0.0)
+    shapes.sort(key=lambda p: -abs(cv2.contourArea(
+        p.reshape(-1, 1, 2).astype(np.int32))))
+    return shapes
+
+
+def _drop_attached_regions(color_shapes: list[np.ndarray],
+                           shapes: list[np.ndarray],
+                           size: tuple[int, int]) -> list[np.ndarray]:
+    """去掉「阈值路线已经圈住的图形」所涵盖的同色块。
+
+    同色路线按颜色核心圈地，轮廓缩在物体物理边缘的内侧：同一个图形两
+    边都找到时，它的轮廓既和已有识别大面积重叠（IoU 高），或者整个
+    落在已有识别的里面（色块是物体的印刷面、编号区——橡皮的蓝纸套、
+    表盘的数字圈）。这类块不再补报，一个物体也不被拆成两半；只有阈值
+    路线完全没看见的图形（整面墙里单独的一排色条、夜里立在路边的金属
+    立柱）才会作为新图形加进来。"""
+    if not shapes or not color_shapes:
+        return color_shapes
+    h, w = size
+    kept: list[np.ndarray] = []
+    fills: list[np.ndarray] = []
+    for s in shapes:
+        pts: np.ndarray = s.reshape(-1, 1, 2).astype(np.int32)
+        fill: np.ndarray = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(fill, [pts], 255)
+        fills.append(fill)
+    for c in color_shapes:
+        pts = c.reshape(-1, 1, 2).astype(np.int32)
+        area_c: float = abs(cv2.contourArea(pts))
+        if area_c <= 0:
+            continue
+        fill_c: np.ndarray = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(fill_c, [pts], 255)
+        redundant: bool = False
+        for s, fill_s in zip(shapes, fills):
+            if _loop_iou(c, s) >= 0.45:
+                redundant = True
+                break
+            if float(((fill_c > 0) & (fill_s > 0)).sum()) >= 0.80 * area_c:
+                redundant = True
+                break
+        if not redundant:
+            kept.append(c)
+    return kept
+
+
 def _solid_blob_shapes(gray: np.ndarray, min_ratio: float
                        ) -> list[np.ndarray]:
     """白底上的实心深色图形（涂黑、印刷剪影）直接按连通域取外轮廓。
@@ -2316,6 +2713,18 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
         # 连闭合边都没有、只有密集细线（百叶风口、格栅）时，按高频区取外框
         shapes = _drop_fake_photo_shapes(
             small, grad, _dense_edge_shapes(small, grad), check_light=True)
+    # 同色区域是独立于亮度的另一条线索：阈值分割把「颜色和背景一样亮」的
+    # 图形（托盘里的黄圆盖、黑眼眶里的白眼球）连成别的物体的外轮廓，同色
+    # 路线按颜色把它们单独圈出来。放在全部回退路线之后，只补充上面所有
+    # 路线都没找到的图形：它的轮廓按颜色核心圈定，阴影里的边缘像素进不了
+    # 色块，轮廓缩在物理边界内侧、顶点圆角跟着缩水（同一个八边形会被它描
+    # 圆），所以与已有识别大面积重叠或整个落在其中的色块都不补报，一个
+    # 物体也不被拆成两半
+    color_shapes: list[np.ndarray] = _color_region_shapes(small, lab, grad,
+                                                          min_ratio)
+    color_shapes = _drop_attached_regions(color_shapes, shapes,
+                                          small.shape[:2])
+    shapes += _drop_fake_photo_shapes(small, grad, color_shapes)
     shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
     shapes.sort(key=lambda p: -abs(cv2.contourArea(
         p.reshape(-1, 1, 2).astype(np.int32))))

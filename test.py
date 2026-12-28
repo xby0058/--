@@ -2542,7 +2542,7 @@ def _color_region_shapes(small: np.ndarray, lab: np.ndarray, grad: np.ndarray,
 def _drop_attached_regions(color_shapes: list[np.ndarray],
                            shapes: list[np.ndarray],
                            size: tuple[int, int]) -> list[np.ndarray]:
-    """去掉「阈值路线已经圈住的图形」所涵盖的同色块。
+    """去掉「阈值路线已经圈住的图形」所涵盖的同色块，只留真正的内部图形。
 
     同色路线按颜色核心圈地，轮廓缩在物体物理边缘的内侧：同一个图形两
     边都找到时，它的轮廓既和已有识别大面积重叠（IoU 高），或者整个
@@ -2550,6 +2550,15 @@ def _drop_attached_regions(color_shapes: list[np.ndarray],
     表盘的数字圈）。这类块不再补报，一个物体也不被拆成两半；只有阈值
     路线完全没看见的图形（整面墙里单独的一排色条、夜里立在路边的金属
     立柱）才会作为新图形加进来。"""
+    # 但「落在已有识别里面」也可能是叠在另一个物体上的独立图形：黄圆盖
+    # 坐在浅棕托盘的凹槽里，阈值路线只圈出整个托盘（八边形），同色路线
+    # 圈出的圆盖被当成「托盘里面的印刷面」丢掉。区分靠类别：同一个物体的
+    # 印刷面、受光面与整体外形同类（橡皮的蓝色标签和橡皮都是长方形、纸盒
+    # 顶面和纸盒都是梯形、一排红卡的色块和红卡都是长方形），而独立叠放的
+    # 图形多半是另一种几何类别（圆盖是圆形、托盘是八边形）。只有类别不同、
+    # 又明显不是同一轮廓（IoU 没高到近似重合）的内部色块才恢复。
+    parent_groups: list[str] = [
+        analyze_shape(s, None, photo=True)["group"] for s in shapes]
     if not shapes or not color_shapes:
         return color_shapes
     h, w = size
@@ -2568,13 +2577,18 @@ def _drop_attached_regions(color_shapes: list[np.ndarray],
         fill_c: np.ndarray = np.zeros((h, w), np.uint8)
         cv2.fillPoly(fill_c, [pts], 255)
         redundant: bool = False
-        for s, fill_s in zip(shapes, fills):
-            if _loop_iou(c, s) >= 0.45:
-                redundant = True
-                break
-            if float(((fill_c > 0) & (fill_s > 0)).sum()) >= 0.80 * area_c:
-                redundant = True
-                break
+        for s, fill_s, parent_group in zip(shapes, fills, parent_groups):
+            iou: float = _loop_iou(c, s)
+            inside: bool = (
+                float(((fill_c > 0) & (fill_s > 0)).sum()) >= 0.80 * area_c)
+            if iou < 0.45 and not inside:
+                continue
+            group: str = analyze_shape(c, None, photo=True)["group"]
+            distinct_inner: bool = (
+                iou < 0.85 and group != "未知" and parent_group != "未知"
+                and group != parent_group)
+            redundant = not distinct_inner
+            break
         if not redundant:
             kept.append(c)
     return kept

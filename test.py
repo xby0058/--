@@ -2803,6 +2803,135 @@ def _panel_detail_shapes(small: np.ndarray, lab: np.ndarray,
     return out
 
 
+def _same_color_small_shapes(small: np.ndarray, lab: np.ndarray,
+                             grad: np.ndarray, shapes: list[np.ndarray],
+                             min_ratio: float) -> list[np.ndarray]:
+    """同色小图形补全：同一种颜色、同一类别的图形重复出现成一批时，该颜色的
+    更小色块也算图形。
+
+    17.jpg 是一整面红色卡片，大卡片已经被正常识别，小卡片低于照片路线 0.8%
+    的面积下限，被当成背景碎片丢掉。直接全局降门槛会把 2.jpg 的幕墙、5.jpg
+    灯管里的格栅碎片也收进来；这里的依据是「同色同类的图形已经重复出现至少
+    5 个」——既然这个颜色确实是一批独立图形，该颜色的更小成员就按图形补全，
+    单次出现的颜色（窗格、反光、背景文字）仍维持原门槛。补出来的色块要通过
+    与同色路线同样的实心度、彩度边界、反光/发光检查，并排除已经被现有结果
+    圈住的块；类别还必须与已识别的那批图形一致。"""
+    if len(shapes) < 5:
+        return []
+    area_img: float = float(small.shape[0] * small.shape[1])
+    min_area: float = area_img * min_ratio
+    analyses = [analyze_shape(s, None, photo=True) for s in shapes]
+    fills: list[np.ndarray] = []
+    fill_areas: list[float] = []
+    colors: list[Optional[np.ndarray]] = []
+    for s, res in zip(shapes, analyses):
+        m: np.ndarray = np.zeros(small.shape[:2], np.uint8)
+        cv2.fillPoly(m, [s.reshape(-1, 1, 2).astype(np.int32)], 255)
+        fills.append(m)
+        fa: float = float((m > 0).sum())
+        fill_areas.append(fa)
+        if res["group"] == "未知" or fa <= 0:
+            colors.append(None)
+        else:
+            colors.append(np.median(lab[m > 0], axis=0))
+    # 找出「同色同类且至少 5 个」的颜色种子；相近颜色只留一个种子
+    seeds: list[dict] = []
+    for i, res in enumerate(analyses):
+        col = colors[i]
+        if col is None:
+            continue
+        same: list[int] = [
+            j for j, other in enumerate(colors)
+            if other is not None and analyses[j]["group"] == res["group"]
+            and float(np.linalg.norm(col - other)) <= 25.0]
+        if len(same) < 5:
+            continue
+        if any(float(np.linalg.norm(col - s["color"])) <= 15.0 for s in seeds):
+            continue
+        seeds.append(dict(color=col, groups={analyses[j]["group"]
+                                             for j in same}))
+    if not seeds:
+        return []
+    grad_c: np.ndarray = _color_grad(lab)
+
+    def overlaps(comp: np.ndarray, ca: float, other_fills: list[np.ndarray],
+                 other_areas: list[float]) -> bool:
+        """补出来的块是否已经被已有/已补的结果圈住，或是同一个对象。"""
+        for fm, fa in zip(other_fills, other_areas):
+            inter: float = float(((comp > 0) & (fm > 0)).sum())
+            if inter >= 0.80 * ca or inter / (ca + fa - inter + 1e-9) >= 0.45:
+                return True
+        return False
+
+    new: list[np.ndarray] = []
+    new_fills: list[np.ndarray] = []
+    new_areas: list[float] = []
+    for seed in seeds:
+        dist: np.ndarray = np.linalg.norm(
+            lab - seed["color"].astype(np.float32), axis=2)
+        mask: np.ndarray = (dist < 25.0).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(
+            mask, cv2.MORPH_OPEN,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(
+            mask, connectivity=8)
+        for i in range(1, num):
+            if stats[i, cv2.CC_STAT_AREA] < min_area:
+                continue
+            comp: np.ndarray = _fill_mask_holes(
+                (labels == i).astype(np.uint8) * 255)
+            ca: float = float((comp > 0).sum())
+            if ca < min_area:
+                continue
+            if overlaps(comp, ca, fills, fill_areas):
+                continue
+            if _is_color_glow(small, grad_c, comp) \
+                    or _is_surface_glare(comp, lab, grad):
+                continue
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL,
+                                           cv2.CHAIN_APPROX_NONE)
+            if not contours:
+                continue
+            contour: np.ndarray = _smooth_contour(
+                max(contours, key=cv2.contourArea), sigma_frac=0.02)
+            pts: np.ndarray = contour.reshape(-1, 1, 2).astype(np.int32)
+            band: np.ndarray = np.zeros_like(comp)
+            cv2.polylines(band, [pts], True, 255, 3)
+            if float(grad_c[band > 0].mean()) < 30.0:
+                continue
+            hull_area: float = abs(cv2.contourArea(cv2.convexHull(pts)))
+            if abs(cv2.contourArea(pts)) / (hull_area + 1e-9) < 0.55:
+                continue
+            x, y, bw, bh = cv2.boundingRect(pts)
+            if x <= 2 or y <= 2 or x + bw >= small.shape[1] - 2 \
+                    or y + bh >= small.shape[0] - 2:
+                continue
+            solidity: float = abs(cv2.contourArea(pts)) / (hull_area + 1e-9)
+            rect = cv2.minAreaRect(contour.reshape(-1, 2).astype(np.float32))
+            (_, (rw, rh), _) = rect
+            rect_area = float(rw * rh)
+            aspect: float = max(rw, rh) / (min(rw, rh) + 1e-9)
+            rectangular: bool = (rect_area > 0 and ca / rect_area >= 0.75
+                                 and solidity >= 0.85)
+            res = analyze_shape(contour, None, photo=True)
+            if (res["name"] in ("长方形", "正方形") and rectangular) \
+                    or (res["group"] == "未知" and rectangular
+                        and aspect >= 1.5):
+                # 小卡片的圆角会让轮廓残差在放大后略超照片模式阈值（21" 卡
+                # 放大后就会从长方形掉成未知），近似矩形且填得满时统一按最小
+                # 外接矩形报，轮廓也更干净
+                contour = cv2.boxPoints(rect).astype(np.float32)
+                res = analyze_shape(contour, None, photo=True)
+            if res["group"] == "未知" or res["group"] not in seed["groups"]:
+                continue
+            if overlaps(comp, ca, new_fills, new_areas):
+                continue
+            new.append(contour)
+            new_fills.append(comp)
+            new_areas.append(ca)
+    return new
+
+
 def _solid_blob_shapes(gray: np.ndarray, min_ratio: float
                        ) -> list[np.ndarray]:
     """白底上的实心深色图形（涂黑、印刷剪影）直接按连通域取外轮廓。
@@ -2970,6 +3099,9 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                                        shapes + rest_colors, min_ratio)
         details = _drop_fake_photo_shapes(small, grad, details)
     shapes += rest_colors + panels + details
+    # 同色图形成批重复出现时，补齐低于常规面积下限的同色小图形（17.jpg 的红卡）
+    shapes += _same_color_small_shapes(small, lab, grad, shapes,
+                                       0.25 * min_ratio)
     shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
     shapes.sort(key=lambda p: -abs(cv2.contourArea(
         p.reshape(-1, 1, 2).astype(np.int32))))

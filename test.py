@@ -2219,6 +2219,59 @@ def _solid_blob_shapes(gray: np.ndarray, min_ratio: float
     return shapes
 
 
+def _drop_fake_photo_shapes(small: np.ndarray, grad: np.ndarray,
+                            shapes: list[np.ndarray],
+                            check_light: bool = False) -> list[np.ndarray]:
+    """照片模式出口处统一剔除两类「像图形、其实是背景」的轮廓。
+
+    一是贴着画面边缘、轮廓又凹成几瓣的区域：栏杆、窗棂、台阶缝这些背景碎片
+    会被边缘回退圈成一整块（12.jpg 垃圾桶旁边的栏杆、13.jpg 整段楼梯），它
+    既不是物体也不是图形。二是回退路线上漏进来的发光体：前景分割那条路有
+    过曝检查，两条回退路线没有，绿灯的光斑会从那里漏进来（10.jpg 的绿灯）。"""
+    h, w = small.shape[:2]
+    margin: float = 0.015 * min(h, w)
+    kept: list[np.ndarray] = []
+    for contour in shapes:
+        pts: np.ndarray = contour.astype(np.int32).reshape(-1, 1, 2)
+        x, y, bw, bh = cv2.boundingRect(pts)
+        near_border: bool = (x < margin or y < margin
+                             or x + bw > w - margin or y + bh > h - margin)
+        area: float = abs(cv2.contourArea(pts))
+        solidity: float = area / (
+            abs(cv2.contourArea(cv2.convexHull(pts))) + 1e-9)
+        if near_border and solidity < 0.90:
+            continue
+        if check_light:
+            mask: np.ndarray = np.zeros((h, w), np.uint8)
+            cv2.drawContours(mask, [pts], -1, 255, -1)
+            if _is_light_source(small, grad, mask):
+                continue
+        kept.append(contour)
+    return kept
+
+
+def _is_light_source(img: np.ndarray, grad: np.ndarray,
+                     mask: np.ndarray) -> bool:
+    """这块区域是不是一盏亮着的灯，而不是被照亮的物体。
+
+    只看过曝分不清灯和白纸、白面板——三者都是三通道顶到 255。灯的特点一是
+    亮得发色（绿灯光心以外是一大片高饱和的绿），二是光斑内部平滑、几乎没有
+    纹理；白纸上的印刷图案、警示贴上的字都会在内部留下强梯度。"""
+    body: np.ndarray = mask > 0
+    if body.sum() < 50:
+        return False
+    px: np.ndarray = img[body].astype(np.int16)
+    high: np.ndarray = px.max(axis=1)
+    low: np.ndarray = px.min(axis=1)
+    colored: float = float(((high >= 240) & (high - low >= 40)).mean())
+    if colored < 0.08:
+        return False
+    core: np.ndarray = cv2.erode(
+        (mask > 0).astype(np.uint8),
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0
+    return bool(core.any()) and float(grad[core].mean()) < 20.0
+
+
 def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                       ) -> list[np.ndarray]:
     """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
@@ -2247,19 +2300,23 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
             small, _saturated_color_mask(lab), lab, grad, min_ratio)
         if extra:
             shapes = drop_duplicate_loops(shapes + extra, iou=0.6)
-    shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
+    shapes = _drop_fake_photo_shapes(small, grad, shapes)
     if not shapes:
         # 白底实心深色图形（涂黑的三角形、圆）：前景掩码什么都分不出来。这种
         # 图是干净的图样，没有照片噪点要压，用调用方给的最小面积而不是照片下限
-        shapes = [c / scale for c in
-                  _solid_blob_shapes(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY),
-                                     min_area_ratio)]
+        shapes = _drop_fake_photo_shapes(small, grad, _solid_blob_shapes(
+            cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), min_area_ratio),
+            check_light=True)
     if not shapes:
         # 亮度和彩度都分不开（白面板贴白墙、透明玻璃球）时，改用边缘围出的区域
-        shapes = [c / scale for c in _edge_closed_shapes(small, grad, min_ratio)]
+        shapes = _drop_fake_photo_shapes(
+            small, grad, _edge_closed_shapes(small, grad, min_ratio),
+            check_light=True)
     if not shapes:
         # 连闭合边都没有、只有密集细线（百叶风口、格栅）时，按高频区取外框
-        shapes = [c / scale for c in _dense_edge_shapes(small, grad)]
+        shapes = _drop_fake_photo_shapes(
+            small, grad, _dense_edge_shapes(small, grad), check_light=True)
+    shapes = [s / scale for s in shapes]  # 还原到原图坐标，尺寸才有意义
     shapes.sort(key=lambda p: -abs(cv2.contourArea(
         p.reshape(-1, 1, 2).astype(np.int32))))
     return shapes
@@ -2333,9 +2390,17 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
         photo_is_photo = any(
             abs(cv2.contourArea(pts.reshape(-1, 1, 2).astype(np.int32)))
             > img_area * 0.06 for pts in photo_loops)
-    # 选模式只看真正认出来的图形个数：全是「未知」的一边说明这条路没走通
+    # 选模式只看真正认出来的图形个数：全是「未知」的一边说明这条路没走通。
+    # 笔迹路线在照片上也会沿窗框、砖缝凑出一堆「闭合」的小多边形（2.jpg 的
+    # 玻璃幕墙一次凑出十二个三角形/梯形），所以照片路线一个都没认出来、笔迹
+    # 路线又全是碎块（没有一个占到画面 2%）时，宁可什么都不报也不报这些
+    stroke_strong: bool = any(
+        abs(cv2.contourArea(res["contour"].reshape(-1, 1, 2).astype(np.int32)))
+        > img_area * 0.02 for res in _named(stroke_results))
     if mode == "photo" or (mode == "auto"
                            and (photo_is_photo or not _named(stroke_results)
+                                or (not stroke_strong
+                                    and not _named(photo_results))
                                 or len(_named(photo_results))
                                 >= 2 * len(_named(stroke_results)))):
         results = photo_results

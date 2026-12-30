@@ -3225,6 +3225,67 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
     return shapes
 
 
+def find_glass_circle(img: np.ndarray,
+                      min_area_ratio: float = 0.02) -> list[np.ndarray]:
+    """透明球体兜底：常规分割全空时，用 Hough 圆找一圈大的折射边缘。
+
+    透明玻璃球和背景亮度、颜色几乎一样，阈值、彩度、边缘围区域都分不出实体；
+    但球的折射外沿仍是一圈梯度，Hough 圆能找出来。只在照片路线没有其它候选
+    且笔迹路线也没认出图形时调用；再用「圆周上至少三分之一有边缘」和面积
+    下限确认不是背景里随便找的一个圆。"""
+    h, w = img.shape[:2]
+    if min(h, w) < 100:
+        return []
+    scale: float = min(1.0, 640.0 / max(h, w))
+    small: np.ndarray = (cv2.resize(img, None, fx=scale, fy=scale,
+                                    interpolation=cv2.INTER_AREA)
+                         if scale < 1.0 else img.copy())
+    gray: np.ndarray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blur: np.ndarray = cv2.GaussianBlur(gray, (9, 9), 2)
+    min_dim: float = float(min(small.shape[:2]))
+    circles = cv2.HoughCircles(
+        blur, cv2.HOUGH_GRADIENT, dp=1.2,
+        minDist=max(20, int(0.15 * min_dim)),
+        param1=80, param2=40,
+        minRadius=max(8, int(0.06 * min_dim)),
+        maxRadius=max(9, int(0.48 * min_dim)))
+    if circles is None:
+        return []
+    edges: np.ndarray = cv2.Canny(blur, 50, 150)
+    dist: np.ndarray = cv2.distanceTransform(
+        (edges == 0).astype(np.uint8), cv2.DIST_L2, 3)
+    area_img: float = float(small.shape[0] * small.shape[1])
+    angles: np.ndarray = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
+    best: Optional[tuple[float, float, float]] = None
+    best_score: float = 0.0
+    for x, y, r in circles[0]:
+        area: float = math.pi * r * r
+        if area < area_img * max(0.02, min_area_ratio):
+            continue
+        xs: np.ndarray = np.round(x + r * np.cos(angles)).astype(int)
+        ys: np.ndarray = np.round(y + r * np.sin(angles)).astype(int)
+        inside: np.ndarray = ((xs >= 0) & (xs < small.shape[1])
+                              & (ys >= 0) & (ys < small.shape[0]))
+        if float(inside.mean()) < 0.6:
+            continue
+        support: float = float(
+            (dist[ys[inside], xs[inside]] <= 2.0).mean())
+        if support < 0.32:
+            continue
+        score: float = support * area
+        if score > best_score:
+            best_score = score
+            best = (float(x), float(y), float(r))
+    if best is None:
+        return []
+    cx, cy, radius = best
+    angle: np.ndarray = np.linspace(0.0, 2.0 * math.pi, 180,
+                                    endpoint=False)
+    pts: np.ndarray = np.stack([cx + radius * np.cos(angle),
+                                cy + radius * np.sin(angle)], axis=1) / scale
+    return [pts.astype(np.float32)]
+
+
 def _named(results: list[dict]) -> list[dict]:
     """只挑出真正认出了形状名的结果（不含「未知」）。
 
@@ -3288,6 +3349,8 @@ def detect_shapes(image_path: str, min_area_ratio: float = 0.001,
     photo_is_photo: bool = False
     if mode in ("auto", "photo"):
         photo_loops = find_photo_shapes(img, min_area_ratio=min_area_ratio)
+        if not photo_loops and not _named(stroke_results):
+            photo_loops = find_glass_circle(img, min_area_ratio)
         photo_results = [analyze_shape(pts, scale, photo=True)
                          for pts in photo_loops]
         photo_is_photo = any(

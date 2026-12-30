@@ -842,7 +842,8 @@ def _ellipse_fit_error(contour: np.ndarray) -> float:
     return best
 
 
-def classify_round_shape(contour: np.ndarray, area: float) -> str:
+def classify_round_shape(contour: np.ndarray, area: float,
+                         photo: bool = False) -> str:
     """判断闭合轮廓是否为圆形/椭圆：要求处处弯曲（没有笔直段）且拟合误差小。
 
     比「圆度 + 填充率」阈值稳健：手绘圆有个把凹口时圆度会掉到 0.84，用拟合
@@ -850,7 +851,12 @@ def classify_round_shape(contour: np.ndarray, area: float) -> str:
     pts: np.ndarray = contour.reshape(-1, 2).astype(np.float64)
     if len(pts) < 24:
         return "其他"
-    if _min_window_bend(pts) < 0.015:
+    # 细长椭圆的两端本来就可能接近直线：长短轴比 2:1 的手绘椭圆最小弯度
+    # 只有 0.014 左右。拟合椭圆误差极小（<0.02）时放它过这关；多边形/直边
+    # 图形拟合不成这么贴的椭圆。照片路线维持原门槛，避免影响实物判定。
+    ell_err: float = _ellipse_fit_error(contour)
+    if _min_window_bend(pts) < 0.015 \
+            and (photo or ell_err >= 0.02):
         return "其他"  # 有明显的笔直段 → 直边图形或扇形
     rect = cv2.minAreaRect(contour)
     w, h = rect[1]
@@ -859,7 +865,7 @@ def classify_round_shape(contour: np.ndarray, area: float) -> str:
     aspect: float = max(w, h) / (min(w, h) + 1e-9)
     if aspect < 1.20 and _circle_fit_error(pts) < 0.055:
         return "圆形"
-    if 1.15 < aspect < 3.0 and _ellipse_fit_error(contour) < 0.07:
+    if 1.15 < aspect < 3.0 and ell_err < 0.07:
         return "椭圆"
     return "其他"
 
@@ -1086,7 +1092,7 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
         # 取整会把圆弧压成一段段同 x/同 y 的台阶，拱度算出来是 0，圆形被判成
         # 多边形。面积、周长仍用取整轮廓，数值更接近像素统计
         name: str = classify_round_shape(
-            points.reshape(-1, 1, 2).astype(np.float32), area)
+            points.reshape(-1, 1, 2).astype(np.float32), area, photo=photo)
         if name in ("圆形", "椭圆"):
             # 再跟折线拟合比一次：真的圆/椭圆用七八段弦去逼近，误差要比椭圆
             # 自身大一个量级；直边图形反过来——六边形、正方形用折线拟合几乎

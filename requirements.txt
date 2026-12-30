@@ -1,4 +1,4 @@
 # test.py 几何形状识别脚本的运行依赖
-opencv-python
+opencv-contrib-python
 numpy
 pillow

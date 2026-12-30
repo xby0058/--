@@ -3228,6 +3228,35 @@ def _round_top_circle(shape: np.ndarray, area_img: float
                      cy + radius * np.sin(angle)], axis=1).astype(np.float32)
 
 
+def _refine_dense_shapes(shapes: list[np.ndarray],
+                         area_img: float) -> list[np.ndarray]:
+    """整理密集边线回退结果：树桩这类恢复圆顶，格栅/网格纸这类拟合矩形。
+
+    密集边线路线只给了「高频区域」的外轮廓，像网格纸压缩后边缘会有小毛边，
+    多边形拟合多出一个顶点就掉成未知；实心度和最小外接矩形填充率都够高时按
+    矩形测量。圆顶（12.jpg 树桩）先走圆拟合，避免把圆顶硬套成矩形。"""
+    refined: list[np.ndarray] = []
+    for s in shapes:
+        if analyze_shape(s, None, photo=True)["group"] == "未知":
+            circle = _round_top_circle(s, area_img)
+            if circle is not None:
+                refined.append(circle)
+                continue
+            pts: np.ndarray = s.reshape(-1, 1, 2).astype(np.int32)
+            area: float = abs(cv2.contourArea(pts))
+            hull: float = abs(cv2.contourArea(cv2.convexHull(pts)))
+            rect = cv2.minAreaRect(s.reshape(-1, 2).astype(np.float32))
+            (_, (rw, rh), _) = rect
+            rect_area: float = float(rw * rh)
+            if hull > 0 and rect_area > 0 \
+                    and area / (hull + 1e-9) >= 0.95 \
+                    and area / rect_area >= 0.85:
+                refined.append(cv2.boxPoints(rect).astype(np.float32))
+                continue
+        refined.append(s)
+    return refined
+
+
 def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                       ) -> list[np.ndarray]:
     """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
@@ -3265,23 +3294,34 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
             check_light=True)
     if not shapes:
         # 亮度和彩度都分不开（白面板贴白墙、透明玻璃球）时，改用边缘围出的区域
-        shapes = _drop_fake_photo_shapes(
+        edge_shapes: list[np.ndarray] = _drop_fake_photo_shapes(
             small, grad, _edge_closed_shapes(small, grad, min_ratio),
             check_light=True)
-    if not shapes:
-        # 连闭合边都没有、只有密集细线（百叶风口、格栅）时，按高频区取外框
-        dense: list[np.ndarray] = _drop_fake_photo_shapes(
-            small, grad, _dense_edge_shapes(small, grad), check_light=True)
-        refined: list[np.ndarray] = []
-        for s in dense:
-            if analyze_shape(s, None, photo=True)["group"] == "未知":
-                circle = _round_top_circle(
-                    s, float(small.shape[0] * small.shape[1]))
-                if circle is not None:
-                    refined.append(circle)
-                    continue
-            refined.append(s)
-        shapes = refined
+        area_img: float = float(small.shape[0] * small.shape[1])
+        weak_edge: bool = bool(edge_shapes) and all(
+            analyze_shape(s, None, photo=True)["group"] == "未知"
+            and abs(cv2.contourArea(s.reshape(-1, 1, 2).astype(np.int32)))
+            < 0.05 * area_img for s in edge_shapes)
+        if edge_shapes and not weak_edge:
+            shapes = edge_shapes
+        else:
+            # 连闭合边都没有、只有密集细线（百叶风口、格栅、网格纸）时，按
+            # 高频区取外框。边缘闭路只找到一小块未知碎片时也试一次，选更大者。
+            dense: list[np.ndarray] = _refine_dense_shapes(
+                _drop_fake_photo_shapes(
+                    small, grad, _dense_edge_shapes(small, grad),
+                    check_light=True),
+                area_img)
+            if dense and edge_shapes:
+                edge_max: float = max(
+                    abs(cv2.contourArea(s.reshape(-1, 1, 2).astype(np.int32)))
+                    for s in edge_shapes)
+                dense_max: float = max(
+                    abs(cv2.contourArea(s.reshape(-1, 1, 2).astype(np.int32)))
+                    for s in dense)
+                shapes = dense if dense_max > edge_max else edge_shapes
+            else:
+                shapes = dense or edge_shapes
     # 同色区域是独立于亮度的另一条线索：阈值分割把「颜色和背景一样亮」的
     # 图形（托盘里的黄圆盖、黑眼眶里的白眼球）连成别的物体的外轮廓，同色
     # 路线按颜色把它们单独圈出来。放在全部回退路线之后，只补充上面所有

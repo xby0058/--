@@ -2683,7 +2683,8 @@ def _color_region_shapes(small: np.ndarray, lab: np.ndarray, grad: np.ndarray,
 
 def _drop_attached_regions(color_shapes: list[np.ndarray],
                            shapes: list[np.ndarray],
-                           size: tuple[int, int]) -> list[np.ndarray]:
+                           size: tuple[int, int]
+                           ) -> tuple[list[np.ndarray], set[int]]:
     """去掉「阈值路线已经圈住的图形」所涵盖的同色块，只留真正的内部图形。
 
     同色路线按颜色核心圈地，轮廓缩在物体物理边缘的内侧：同一个图形两
@@ -2691,7 +2692,13 @@ def _drop_attached_regions(color_shapes: list[np.ndarray],
     落在已有识别的里面（色块是物体的印刷面、编号区——橡皮的蓝纸套、
     表盘的数字圈）。这类块不再补报，一个物体也不被拆成两半；只有阈值
     路线完全没看见的图形（整面墙里单独的一排色条、夜里立在路边的金属
-    立柱）才会作为新图形加进来。"""
+    立柱）才会作为新图形加进来。
+
+    反方向的情况也要处理：阈值路线把物体和贴在旁边的强反光/灯罩并成一个大
+    轮廓，同色路线却单独圈出了正确的图形（20.jpg 的红色圆形剪纸连同顶灯被
+    圈成八边形，同色路线找到真正的圆形）。这时如果同色图形类别不同、几乎
+    覆盖整个父轮廓（IoU≥0.85 且面积≥父轮廓 85%），就让同色图形替换父轮廓，
+    而不是把正确图形当重复扔掉。"""
     # 但「落在已有识别里面」也可能是叠在另一个物体上的独立图形：黄圆盖
     # 坐在浅棕托盘的凹槽里，阈值路线只圈出整个托盘（八边形），同色路线
     # 圈出的圆盖被当成「托盘里面的印刷面」丢掉。区分靠类别：同一个物体的
@@ -2701,16 +2708,22 @@ def _drop_attached_regions(color_shapes: list[np.ndarray],
     # 又明显不是同一轮廓（IoU 没高到近似重合）的内部色块才恢复。
     parent_groups: list[str] = [
         analyze_shape(s, None, photo=True)["group"] for s in shapes]
+    parent_ellipse_err: list[float] = [
+        _ellipse_fit_error(s.reshape(-1, 1, 2).astype(np.int32))
+        for s in shapes]
     if not shapes or not color_shapes:
-        return color_shapes
+        return color_shapes, set()
     h, w = size
     kept: list[np.ndarray] = []
     fills: list[np.ndarray] = []
+    parent_areas: list[float] = []
     for s in shapes:
         pts: np.ndarray = s.reshape(-1, 1, 2).astype(np.int32)
         fill: np.ndarray = np.zeros((h, w), np.uint8)
         cv2.fillPoly(fill, [pts], 255)
         fills.append(fill)
+        parent_areas.append(abs(cv2.contourArea(pts)))
+    replacements: dict[int, tuple[float, np.ndarray]] = {}
     for c in color_shapes:
         pts = c.reshape(-1, 1, 2).astype(np.int32)
         area_c: float = abs(cv2.contourArea(pts))
@@ -2719,21 +2732,48 @@ def _drop_attached_regions(color_shapes: list[np.ndarray],
         fill_c: np.ndarray = np.zeros((h, w), np.uint8)
         cv2.fillPoly(fill_c, [pts], 255)
         redundant: bool = False
-        for s, fill_s, parent_group in zip(shapes, fills, parent_groups):
+        replacement_parent: Optional[int] = None
+        for idx, (s, fill_s, parent_group) in enumerate(
+                zip(shapes, fills, parent_groups)):
             iou: float = _loop_iou(c, s)
             inside: bool = (
                 float(((fill_c > 0) & (fill_s > 0)).sum()) >= 0.80 * area_c)
             if iou < 0.45 and not inside:
                 continue
             group: str = analyze_shape(c, None, photo=True)["group"]
-            distinct_inner: bool = (
-                iou < 0.85 and group != "未知" and parent_group != "未知"
-                and group != parent_group)
-            redundant = not distinct_inner
+            if group == "未知" or parent_group == "未知":
+                redundant = True
+            elif group == parent_group:
+                # 同一个圆被阈值路线圈进了旁边的大反光/灯罩（20.jpg 红色剪纸
+                # 连同顶灯成了一个大圆），颜色路线却是干净的小圆：轮廓几乎
+                # 重合、同色图形明显更圆时换掉父轮廓
+                color_err: float = _ellipse_fit_error(
+                    c.reshape(-1, 1, 2).astype(np.int32))
+                if group in ("圆形", "椭圆") and iou >= 0.85 \
+                        and parent_areas[idx] > 0 \
+                        and area_c >= 0.85 * parent_areas[idx] \
+                        and color_err < 0.02 \
+                        and parent_ellipse_err[idx] - color_err > 0.02:
+                    replacement_parent = idx
+                else:
+                    redundant = True
+            elif iou < 0.85:
+                redundant = False  # 叠在父物体上的独立内部图形，两个都留
+            elif parent_areas[idx] > 0 \
+                    and area_c >= 0.85 * parent_areas[idx]:
+                replacement_parent = idx  # 父轮廓被旁边反光/背景撑大了，换掉
+            else:
+                redundant = True
             break
-        if not redundant:
+        if replacement_parent is not None:
+            prev = replacements.get(replacement_parent)
+            if prev is None or area_c > prev[0]:
+                replacements[replacement_parent] = (area_c, c)
+        elif not redundant:
             kept.append(c)
-    return kept
+    for _, c in replacements.values():
+        kept.append(c)
+    return kept, set(replacements)
 
 
 def _panel_rectangle(small: np.ndarray,
@@ -3191,8 +3231,11 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
     # 物体也不被拆成两半
     color_shapes: list[np.ndarray] = _color_region_shapes(small, lab, grad,
                                                           min_ratio)
-    color_shapes = _drop_attached_regions(color_shapes, shapes,
-                                          small.shape[:2])
+    color_shapes, replaced_parents = _drop_attached_regions(
+        color_shapes, shapes, small.shape[:2])
+    if replaced_parents:
+        shapes = [s for i, s in enumerate(shapes)
+                  if i not in replaced_parents]
     color_shapes = _drop_fake_photo_shapes(small, grad, color_shapes)
     # 大块又认不出类别的色块里，若藏着一块边缘笔直的矩形面板（12.jpg 垃圾桶
     # 的双门面板），用面板外框替换这块乱七八糟的轮廓；再把面板上亮于底色的

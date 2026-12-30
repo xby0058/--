@@ -209,7 +209,8 @@ def make_image(rng: random.Random) -> tuple[np.ndarray, list[dict]]:
         placed: Optional[list[tuple[float, float]]] = _place(pts, rng)
         if placed is None:
             continue
-        contour: np.ndarray = np.round(np.asarray(placed, float)).astype(np.int32)
+        contour: np.ndarray = np.round(
+            np.asarray(placed, float)).astype(np.int32)
         cv2.polylines(canvas, [contour.reshape(-1, 1, 2)], True, (0, 0, 0),
                       LINE_W, cv2.LINE_AA)
         truth.append(dict(name=name, area=area, perimeter=peri,
@@ -384,7 +385,7 @@ def score_image(gt_shapes: list[dict], results: list[dict],
         area: Optional[float] = _parse_metric(res["lines"], "面积")
         peri: Optional[float] = _parse_metric(res["lines"], "周长")
         area_err: Optional[float] = (abs(area - gt["area"]) / gt["area"]
-                                    if area is not None else None)
+                                     if area is not None else None)
         peri_err: Optional[float] = (abs(peri - gt["perimeter"]) / gt["perimeter"]
                                      if peri is not None else None)
         name_ok: bool = res["name"] == gt["name"]
@@ -468,7 +469,8 @@ def evaluate(mode: str = "stroke", verbose: bool = False,
     rows: list[tuple[str, int, float, list[dict]]] = []
     for image in truth["images"]:
         file_name: str = image["file"]
-        size: tuple[int, int] = cv2.imread(os.path.join(DIR, file_name)).shape[:2]
+        size: tuple[int, int] = cv2.imread(
+            os.path.join(DIR, file_name)).shape[:2]
         score, detail = score_image(image["shapes"], found.get(file_name, []),
                                     float(truth["tolerance"]), size)
         rows.append((file_name, len(image["shapes"]), score, detail))
@@ -486,9 +488,12 @@ if __name__ == "__main__":
                         help="复用已生成的图片与真值，只重跑识别和评分")
     parser.add_argument("-m", "--mode", choices=("stroke", "photo", "auto"),
                         default="stroke", help="识别模式（默认 stroke：合成图是描边图形）")
-    parser.add_argument("-v", "--verbose", action="store_true", help="打印每张图的识别日志")
+    parser.add_argument("-v", "--verbose",
+                        action="store_true", help="打印每张图的识别日志")
     parser.add_argument("-j", "--jobs", type=int, default=_default_jobs(),
                         help="并发进程数（默认按 CPU 核数；1 表示串行）")
+    parser.add_argument("--generate-only",
+                        action="store_true", help="只生成图片与真值，不跑识别和评分")
     args = parser.parse_args()
 
     if not args.score_only:
@@ -496,6 +501,5 @@ if __name__ == "__main__":
         seed: int = (args.seed if args.seed is not None
                      else random.randrange(1, 10 ** 9))
         generate(args.count, seed)
-    evaluate(args.mode, args.verbose, args.jobs)
-
-
+    if not args.generate_only:
+        evaluate(args.mode, args.verbose, args.jobs)

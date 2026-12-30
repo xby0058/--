@@ -709,7 +709,8 @@ def triangle_traits(sides: list[float], angles: list[float]) -> list[str]:
 
 def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
                            parallel_tol: float = 15.0,
-                           comp_tol: float = 12.0) -> str:
+                           comp_tol: float = 12.0,
+                           photo: bool = False) -> str:
     """四边形子分类：正方形/长方形/菱形/平行四边形/直角梯形/等腰梯形/普通梯形/四边形。
 
     right_tol / parallel_tol / comp_tol 是直角、平行与「对角互补」的容差：手绘
@@ -733,6 +734,14 @@ def classify_quadrilateral(pts: np.ndarray, right_tol: float = 10.0,
 
     p01_23: bool = is_parallel(0, 1, 2, 3)
     p12_30: bool = is_parallel(1, 2, 3, 0)
+
+    # 照片里长方形被斜着拍会「近大远小」：两对对边各自略收敛（都在平行容差内），
+    # 但对边长度明显不等，角度也会被透视拉偏到 90°±二十度。这不是真的梯形，
+    # 而是长方形的透视投影。真正的梯形只有一组对边平行；真正的平行四边形
+    # 对边长度接近，另有分支判定。
+    if photo and p01_23 and p12_30 and not opposite_close \
+            and all(abs(a - 90.0) < 22.0 for a in angles):
+        return "长方形"
 
     if all_sides_equal and has_right_angle:
         return "正方形"
@@ -1288,9 +1297,18 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
     if n_vertices == 4:
         # 照片里的实物被透视拉过：直角、平行的容差都放宽一档
         name = (classify_quadrilateral(verts, right_tol=12.0, parallel_tol=25.0,
-                                       comp_tol=16.0)
+                                       comp_tol=16.0, photo=True)
                 if photo else classify_quadrilateral(verts))
         angles = interior_angles(verts)
+        if photo and name == "长方形" \
+                and not all(abs(a - 90.0) < 12.0 for a in angles):
+            return result(name, "四边形", [
+                f"边长 {fmt_len_list(sides, scale)}",
+                f"内角 {' / '.join(f'{a:.1f}°' for a in angles)}",
+                "说明 拍摄角度造成近大远小，按长方形归类",
+                f"周长 {fmt_len(peri, scale)}",
+                f"面积 {fmt_area(area, scale)}",
+            ])
         return result(name, "四边形", [
             f"边长 {fmt_len_list(sides, scale)}",
             f"内角 {' / '.join(f'{a:.1f}°' for a in angles)}",

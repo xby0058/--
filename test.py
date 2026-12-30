@@ -295,7 +295,7 @@ def _merge_close_nodes(nodes: list[dict], max_dist: float = 14.0) -> list[dict]:
 
 
 def attach_chain_ends(chains: list[dict], nodes: list[dict],
-                      radius: float = 11.0) -> None:
+                      radius: float = 22.0) -> None:
     """把每条链的两个端点登记到最近的交叉点节点（超出半径视为自由端）。"""
     for ch in chains:
         ends: list[tuple[Optional[int], float]] = []
@@ -310,12 +310,27 @@ def attach_chain_ends(chains: list[dict], nodes: list[dict],
         ch["ends"] = ends
 
 
-def _tangent_away(poly: list[tuple[int, int]], end: int, k: int = 14) -> np.ndarray:
-    """链端点处「离开节点」的单位切向量。"""
+def _tangent_away(poly: list[tuple[int, int]], end: int, k: int = 14,
+                  node_center: Optional[tuple[float, float]] = None
+                  ) -> np.ndarray:
+    """链端点处「离开节点」的单位切向量。
+
+    节点区被膨胀过，链端常停在节点区外沿、离节点中心十几到二十像素；这时
+    链会从节点区里穿过再露出一小截。按端点倒推的方向指向节点，正好反了，
+    会让同一笔的两半被配到别的图形上去（23.jpg 的圆弧）。若节点中心在链上
+    的最近点明显不在端点，说明端点越过了节点，方向取反。"""
     seg = poly[:min(k, len(poly))] if end == 0 else poly[::-1][:min(k, len(poly))]
     p0 = np.array([seg[0][1], seg[0][0]], float)
     p1 = np.array([seg[-1][1], seg[-1][0]], float)
     v = p1 - p0
+    if node_center is not None:
+        pts = np.array([[p[1], p[0]] for p in poly], float)
+        dist = np.linalg.norm(pts - np.array(node_center, float), axis=1)
+        j = int(np.argmin(dist))
+        end_idx = 0 if end == 0 else len(poly) - 1
+        if j != end_idx and abs(j - end_idx) >= 8 \
+                and dist[end_idx] - dist[j] > 8.0:
+            v = -v
     n = float(np.linalg.norm(v))
     return v / n if n > 1e-9 else np.array([1.0, 0.0])
 
@@ -348,13 +363,16 @@ def drop_spur_chains(chains: list[dict], max_len: float = 20.0) -> list[dict]:
 
     短须的方向常常正好对着某条主笔画，会在配对时把「该接哪条链」的决定抢走，
     让主轮廓在拐角处断开；它的自由端还会被跨间隙桥接拉成穿越图形内部的弦。
-    两头都落在交叉点上的短链是真正的连接件，保留。"""
+    两头落在两个不同交叉点上的短链是真正的连接件，保留；两头都落在同一个
+    节点上的短链是交叉区里被切碎的骨架残片，会抢走配对，剔除。"""
     kept: list[dict] = []
     for ch in chains:
         poly = np.array([[p[1], p[0]] for p in ch["poly"]], float)
         length: float = float(np.linalg.norm(np.diff(poly, axis=0), axis=1).sum())
         free: int = sum(1 for end in ch["ends"] if end[0] is None)
-        if not ch["closed"] and length < max_len and free >= 1:
+        ends = [ch["ends"][0][0], ch["ends"][1][0]]
+        same_node: bool = ends[0] is not None and ends[0] == ends[1]
+        if not ch["closed"] and length < max_len and (free >= 1 or same_node):
             continue
         kept.append(ch)
     return kept
@@ -394,7 +412,8 @@ def pair_chain_ends(nodes: list[dict], chains: list[dict],
                 continue
             for k in (0, 1):
                 if ch["ends"][k][0] == ni:
-                    incident.append((ci, k, _tangent_away(ch["poly"], k)))
+                    incident.append((ci, k, _tangent_away(
+                        ch["poly"], k, node_center=nodes[ni]["center"])))
         for a, b in match(incident)[0]:
             pairing[(a[0], a[1])] = (b[0], b[1])
             pairing[(b[0], b[1])] = (a[0], a[1])

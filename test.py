@@ -294,6 +294,78 @@ def _merge_close_nodes(nodes: list[dict], max_dist: float = 14.0) -> list[dict]:
     return merged
 
 
+def _merge_tiny_connector_nodes(nodes: list[dict], chains: list[dict],
+                                max_chain_len: float = 18.0,
+                                max_dist: float = 25.0) -> list[dict]:
+    """把被极短链连着的近节点合成一个交叉区。
+
+    密集交叉处一个交叉区会被切成相距十几二十像素的两三个小节点，节点之间只剩
+    一条几像素长的链（16.jpg 的圆/六边形/四边形交会处）。这种短链不是真实的
+    笔画，而是交叉区里的骨架残留；先合并节点，随后 drop_spur_chains 会把两端
+    落在同一节点的短链剔掉，配对才能按各图形自己的走向分流。只合并「短链相连
+    且整簇节点都很紧凑」的节点，避免把沿一条边排开的多个独立交叉点并在一起。"""
+    parent: list[int] = list(range(len(nodes)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for ch in chains:
+        ni = ch["ends"][0][0]
+        nj = ch["ends"][1][0]
+        if ni is None or nj is None or ni == nj:
+            continue
+        pts: np.ndarray = np.array([[p[1], p[0]] for p in ch["poly"]], float)
+        length: float = float(
+            np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+        if length > max_chain_len:
+            continue
+        d: float = float(np.hypot(
+            nodes[ni]["center"][0] - nodes[nj]["center"][0],
+            nodes[ni]["center"][1] - nodes[nj]["center"][1]))
+        if d > max_dist:
+            continue
+        ra, rb = find(ni), find(nj)
+        if ra != rb:
+            parent[rb] = ra
+    groups: dict[int, list[int]] = {}
+    for i in range(len(nodes)):
+        groups.setdefault(find(i), []).append(i)
+    # 只有整簇节点都挤在一小块地方（任意两中心距都不超过 max_dist）才是「一个
+    # 交叉区被切碎」；沿一条边串成一长串的多节点不能并（17.jpg 的平行四边形
+    # 就是 4 个节点沿边排开，并掉会丢两个图形）
+    def compact(members: list[int]) -> bool:
+        for a in range(len(members)):
+            for b in range(a + 1, len(members)):
+                ca = nodes[members[a]]["center"]
+                cb = nodes[members[b]]["center"]
+                if float(np.hypot(ca[0] - cb[0], ca[1] - cb[1])) > max_dist:
+                    return False
+        return True
+
+    merge_roots = {root for root, members in groups.items()
+                   if len(members) >= 2 and compact(members)}
+    if not merge_roots:
+        return nodes
+    merged: list[dict] = []
+    for root, members in groups.items():
+        if root not in merge_roots:
+            for i in members:
+                merged.append(dict(px=list(nodes[i]["px"]),
+                                   center=nodes[i]["center"]))
+            continue
+        px: list[tuple[int, int]] = []
+        for i in members:
+            px.extend(nodes[i]["px"])
+        merged.append(dict(
+            px=px,
+            center=(float(np.mean([p[1] for p in px])),
+                    float(np.mean([p[0] for p in px])))))
+    return merged
+
+
 def attach_chain_ends(chains: list[dict], nodes: list[dict],
                       radius: float = 22.0) -> None:
     """把每条链的两个端点登记到最近的交叉点节点（超出半径视为自由端）。"""
@@ -1578,6 +1650,8 @@ def find_shape_loops(img: np.ndarray, min_area_ratio: float = 0.001
     skel: np.ndarray = skeletonize(binary)
     nodes, chains = build_stroke_graph(skel)
     nodes = _merge_close_nodes(nodes)
+    attach_chain_ends(chains, nodes)
+    nodes = _merge_tiny_connector_nodes(nodes, chains)
     attach_chain_ends(chains, nodes)
     chains = drop_duplicate_chains(chains)
     attach_chain_ends(chains, nodes)

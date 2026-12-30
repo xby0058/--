@@ -3399,8 +3399,7 @@ def find_glass_circle(img: np.ndarray,
         (edges == 0).astype(np.uint8), cv2.DIST_L2, 3)
     area_img: float = float(small.shape[0] * small.shape[1])
     angles: np.ndarray = np.linspace(0.0, 2.0 * math.pi, 360, endpoint=False)
-    best: Optional[tuple[float, float, float]] = None
-    best_score: float = 0.0
+    candidates: list[tuple[float, float, float, float]] = []
     for x, y, r in circles[0]:
         area: float = math.pi * r * r
         if area < area_img * max(0.02, min_area_ratio):
@@ -3413,20 +3412,38 @@ def find_glass_circle(img: np.ndarray,
             continue
         support: float = float(
             (dist[ys[inside], xs[inside]] <= 2.0).mean())
-        if support < 0.32:
+        if support < 0.075:
             continue
-        score: float = support * area
-        if score > best_score:
-            best_score = score
-            best = (float(x), float(y), float(r))
-    if best is None:
+        candidates.append((float(x), float(y), float(r), support))
+    strong: list[tuple[float, float, float, float]] = [
+        c for c in candidates if c[3] >= 0.32]
+    if not strong:
         return []
-    cx, cy, radius = best
+    # 相邻/重叠的另一个浅色椭圆可能很淡（压缩后 16.jpg 第二个白椭圆的圆周
+    # 边缘支持率只有 0.083），但 Hough 仍给出了半径相近、圆心相邻的候选。
+    # 只在这种候选紧挨着已确认的强圆时补上；孤立的弱圆不要。
+    strong_support: float = max(c[3] for c in strong)
+    chosen: list[tuple[float, float, float]] = []
+    for x, y, r, support in candidates:
+        if support < 0.32:
+            if support < max(0.075, 0.15 * strong_support):
+                continue
+            if not any(
+                    float(np.hypot(x - sx, y - sy)) <= (r + sr) * 1.05
+                    and 0.6 <= r / (sr + 1e-9) <= 1.6
+                    for sx, sy, sr, _ in strong):
+                continue
+        chosen.append((x, y, r))
+    chosen = sorted(
+        chosen, key=lambda c: c[2] * c[2], reverse=True)[:4]
+    out: list[np.ndarray] = []
     angle: np.ndarray = np.linspace(0.0, 2.0 * math.pi, 180,
                                     endpoint=False)
-    pts: np.ndarray = np.stack([cx + radius * np.cos(angle),
-                                cy + radius * np.sin(angle)], axis=1) / scale
-    return [pts.astype(np.float32)]
+    for cx, cy, radius in chosen:
+        pts: np.ndarray = np.stack([cx + radius * np.cos(angle),
+                                    cy + radius * np.sin(angle)], axis=1) / scale
+        out.append(pts.astype(np.float32))
+    return out
 
 
 def _named(results: list[dict]) -> list[dict]:

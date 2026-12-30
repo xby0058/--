@@ -382,7 +382,7 @@ def attach_chain_ends(chains: list[dict], nodes: list[dict],
         ch["ends"] = ends
 
 
-def _tangent_away(poly: list[tuple[int, int]], end: int, k: int = 14,
+def _tangent_away(poly: list[tuple[int, int]], end: int, k: int = 10,
                   node_center: Optional[tuple[float, float]] = None
                   ) -> np.ndarray:
     """链端点处「离开节点」的单位切向量。
@@ -390,7 +390,8 @@ def _tangent_away(poly: list[tuple[int, int]], end: int, k: int = 14,
     节点区被膨胀过，链端常停在节点区外沿、离节点中心十几到二十像素；这时
     链会从节点区里穿过再露出一小截。按端点倒推的方向指向节点，正好反了，
     会让同一笔的两半被配到别的图形上去（23.jpg 的圆弧）。若节点中心在链上
-    的最近点明显不在端点，说明端点越过了节点，方向取反。"""
+    的最近点明显不在端点，说明端点越过了节点，方向取反。切线窗口取 10 个点：
+    窗口太长会把拐角附近另一条笔画的走向平均进来（1.jpg 的半圆会被配到别处）。"""
     seg = poly[:min(k, len(poly))] if end == 0 else poly[::-1][:min(k, len(poly))]
     p0 = np.array([seg[0][1], seg[0][0]], float)
     p1 = np.array([seg[-1][1], seg[-1][0]], float)

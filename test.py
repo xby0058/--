@@ -3183,6 +3183,50 @@ def _is_light_source(img: np.ndarray, grad: np.ndarray,
     return bool(core.any()) and float(grad[core].mean()) < 20.0
 
 
+def _round_top_circle(shape: np.ndarray, area_img: float
+                      ) -> Optional[np.ndarray]:
+    """纹理状未知物体的顶面若是可靠圆弧，返回它的圆形顶面。
+
+    密集边线路线会把树桩这类上下同材质、表面纹理多的物体圈成整块轮廓；
+    顶面本身常是圆的，但侧面连在一起，整体既不像圆也不像任何多边形（12.jpg
+    的树桩）。取轮廓上半段做最小二乘圆拟合：树桩顶面的上沿是真实圆弧，拟合
+    误差只有 0.026；再要求圆的顶部/左右边与轮廓外接框对齐、圆面积与轮廓面积
+    相称，才用圆替换整块未知轮廓。只由密集边线兜底调用，不碰阈值/彩度路线
+    得到的物体。"""
+    pts: np.ndarray = shape.reshape(-1, 2).astype(np.float64)
+    x, y, bw, bh = cv2.boundingRect(shape.reshape(-1, 1, 2).astype(np.int32))
+    area: float = abs(cv2.contourArea(shape.reshape(-1, 1, 2).astype(np.int32)))
+    if area < 0.05 * area_img or bw <= 0 or bh <= 0:
+        return None
+    upper: np.ndarray = pts[pts[:, 1] <= y + 0.5 * bh]
+    if len(upper) < 20:
+        return None
+    X, Y = upper[:, 0], upper[:, 1]
+    mat: np.ndarray = np.stack([2 * X, 2 * Y, np.ones(len(X))], axis=1)
+    sol, *_ = np.linalg.lstsq(mat, X * X + Y * Y, rcond=None)
+    cx, cy = float(sol[0]), float(sol[1])
+    radius: float = math.sqrt(max(float(sol[2]) + cx * cx + cy * cy, 1e-9))
+    err: float = float(
+        np.abs(np.hypot(X - cx, Y - cy) - radius).mean() / radius)
+    if err > 0.035:
+        return None
+    ratio: float = math.pi * radius * radius / (area + 1e-9)
+    if not 0.6 <= ratio <= 1.2:
+        return None
+    # 圆应当正好落在轮廓的顶部、左右两边；偏出去说明只是某段纹理碰巧成弧
+    if abs((cy - radius) - y) > 0.12 * bh:
+        return None
+    if abs((cx - radius) - x) > 0.12 * bw \
+            or abs((cx + radius) - (x + bw)) > 0.12 * bw:
+        return None
+    if cy + radius > y + bh + 0.05 * bh:
+        return None
+    angle: np.ndarray = np.linspace(0.0, 2.0 * math.pi, 180,
+                                    endpoint=False)
+    return np.stack([cx + radius * np.cos(angle),
+                     cy + radius * np.sin(angle)], axis=1).astype(np.float32)
+
+
 def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
                       ) -> list[np.ndarray]:
     """照片模式：把实物从桌面/墙面上分出来，取轮廓交给 analyze_shape。
@@ -3225,8 +3269,18 @@ def find_photo_shapes(img: np.ndarray, min_area_ratio: float = 0.006
             check_light=True)
     if not shapes:
         # 连闭合边都没有、只有密集细线（百叶风口、格栅）时，按高频区取外框
-        shapes = _drop_fake_photo_shapes(
+        dense: list[np.ndarray] = _drop_fake_photo_shapes(
             small, grad, _dense_edge_shapes(small, grad), check_light=True)
+        refined: list[np.ndarray] = []
+        for s in dense:
+            if analyze_shape(s, None, photo=True)["group"] == "未知":
+                circle = _round_top_circle(
+                    s, float(small.shape[0] * small.shape[1]))
+                if circle is not None:
+                    refined.append(circle)
+                    continue
+            refined.append(s)
+        shapes = refined
     # 同色区域是独立于亮度的另一条线索：阈值分割把「颜色和背景一样亮」的
     # 图形（托盘里的黄圆盖、黑眼眶里的白眼球）连成别的物体的外轮廓，同色
     # 路线按颜色把它们单独圈出来。放在全部回退路线之后，只补充上面所有

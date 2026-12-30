@@ -944,7 +944,12 @@ def classify_round_shape(contour: np.ndarray, area: float,
     if w <= 0 or h <= 0:
         return "其他"
     aspect: float = max(w, h) / (min(w, h) + 1e-9)
-    if aspect < 1.20 and _circle_fit_error(pts) < 0.055:
+    circle_err: float = _circle_fit_error(pts)
+    # 照片里球体/圆灯受阴影和反光影响，轮廓会比真实圆略扁一点（19.jpg 的
+    # 金球长短轴比 1.15、圆拟合误差 0.077）；照片模式对近圆（aspect<1.2）把
+    # 误差门槛放到 0.09，仍保留明显椭圆给「椭圆」分支。
+    if aspect < 1.20 and (circle_err < 0.055
+                          or (photo and circle_err < 0.09)):
         return "圆形"
     if 1.15 < aspect < 3.0 and ell_err < 0.07:
         return "椭圆"
@@ -1973,7 +1978,7 @@ def _is_surface_glare(mask: np.ndarray, lab: np.ndarray,
     out_l: float = float(L[ring].mean())
     in_c: float = float(chroma[body].mean())
     out_c: float = float(chroma[ring].mean())
-    if in_l - out_l < 35.0:
+    if in_l - out_l < 25.0:
         return False
     if not 0.75 <= in_c / (out_c + 1e-6) <= 1.20:
         return False

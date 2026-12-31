@@ -218,6 +218,18 @@ def make_image(rng: random.Random) -> tuple[np.ndarray, list[dict]]:
     return canvas, truth
 
 
+def _progress(done: int, total: int, prefix: str, width: int = 30) -> None:
+    """在 stderr 上原地刷新进度条，完成时换行。"""
+    ratio: float = done / total if total else 1.0
+    filled: int = int(width * ratio)
+    bar: str = "█" * filled + "░" * (width - filled)
+    sys.stderr.write(f"\r{prefix} {bar} {done}/{total} ({ratio * 100:5.1f}%)")
+    sys.stderr.flush()
+    if done >= total:
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+
+
 def generate(count: int = 20, seed: int = 20261226) -> str:
     """生成 count 张图与真值文件，返回真值文件路径。"""
     os.makedirs(DIR, exist_ok=True)
@@ -231,6 +243,7 @@ def generate(count: int = 20, seed: int = 20261226) -> str:
         file_name: str = f"{i:02d}.png"
         cv2.imwrite(os.path.join(DIR, file_name), canvas)
         images.append(dict(file=file_name, shapes=truth))
+        _progress(i + 1, count, "生成")
     gt_path: str = os.path.join(DIR, "ground_truth.json")
     with open(gt_path, "w", encoding="utf-8") as f:
         json.dump(dict(seed=seed, tolerance=TOL, images=images), f,
@@ -314,19 +327,23 @@ def run_all(paths: list[str], mode: str, verbose: bool,
 
     结果按 paths 顺序收集、日志也按顺序打印，所以并发与否输出完全一致。"""
     found: dict[str, list[dict]] = {}
+    total: int = len(paths)
     jobs = min(max(jobs, 1), len(paths)) if paths else 1
     if jobs == 1:
-        for path in paths:
+        for i, path in enumerate(paths):
             found[os.path.basename(path)] = run_detect(path, mode, verbose)
+            _progress(i + 1, total, "识别")
         return found
     tasks: list[tuple[str, str]] = [(path, mode) for path in paths]
     with concurrent.futures.ProcessPoolExecutor(
             max_workers=jobs, initializer=_init_worker) as pool:
         # map 按提交顺序产出，日志顺序和串行时一模一样
-        for path, (results, log) in zip(paths, pool.map(_detect_one, tasks)):
+        for i, (path, (results, log)) in enumerate(
+                zip(paths, pool.map(_detect_one, tasks))):
             if verbose:
                 _print_log(path, log)
             found[os.path.basename(path)] = results
+            _progress(i + 1, total, "识别")
     return found
 
 

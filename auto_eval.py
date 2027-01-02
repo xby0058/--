@@ -35,7 +35,7 @@ import io
 import cv2
 import numpy as np
 
-import test as tool
+import main as tool
 
 DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "autotest")
 IMG_W: int = 800
@@ -82,7 +82,7 @@ def _ellipse_pts(a: float, b: float, samples: int = 96
 
 
 def _ellipse_peri(a: float, b: float) -> float:
-    """拉马努金近似，和 test.py 里椭圆周长的算法一致。"""
+    """拉马努金近似，和 main.py 里椭圆周长的算法一致。"""
     return math.pi * (3 * (a + b) - math.sqrt((3 * a + b) * (a + 3 * b)))
 
 

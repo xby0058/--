@@ -1,4 +1,4 @@
-"""手动打分程序：逐张显示 test.py 识别结果图（只显示图形名称，禁用参数），
+"""手动打分程序：逐张显示 main.py 识别结果图（只显示图形名称，禁用参数），
 在 OpenCV 窗口里直接打分（键盘快捷键或鼠标点按钮），最后统计各批次平均分
 并写入 score.log。
 
@@ -27,7 +27,7 @@ import sys
 import cv2
 import numpy as np
 
-import test as tool
+import main as tool
 
 ROOT: str = os.path.dirname(os.path.abspath(__file__))
 BATCHES: list[str] = ["draw_simple", "draw_difficult",
@@ -46,7 +46,7 @@ BATCH_MODE: dict[str, str] = {
 # ============================ 跑识别（只显示名称，去掉参数） ============================
 
 def detect_without_params(image_path: str, mode: str) -> list[dict]:
-    """调用 test.detect_shapes 跑识别，然后把结果里的「面积/周长」等参数行清空，
+    """调用 main.detect_shapes 跑识别，然后把结果里的「面积/周长」等参数行清空，
     只保留图形名称——这样标注图上右侧面板就不会出现参数，符合「禁用参数计算」。
 
     返回识别结果列表（name, group, contour 仍可用作统计）。

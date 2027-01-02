@@ -1205,7 +1205,9 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                 f"半径 {fmt_len(r, scale)}",
                 f"直径 {fmt_len(2 * r, scale)}",
                 f"周长 {fmt_len(2 * math.pi * r, scale)}",
+                f"CV周长 {fmt_len(peri, scale)}",
                 f"面积 {fmt_area(math.pi * r * r, scale)}",
+                f"CV面积 {fmt_area(area, scale)}"
             ])
         if name == "椭圆":
             if len(contour) >= 5:
@@ -1220,7 +1222,9 @@ def analyze_shape(points: np.ndarray, scale: Optional[float],
                 f"长半轴 {fmt_len(a, scale)}，短半轴 {fmt_len(b, scale)}",
                 f"长轴 {fmt_len(2 * a, scale)}，短轴 {fmt_len(2 * b, scale)}",
                 f"周长≈ {fmt_len(p_ellipse, scale)}",
+                f"CV周长 {fmt_len(peri, scale)}",
                 f"面积 {fmt_area(math.pi * a * b, scale)}",
+                f"CV面积 {fmt_area(area, scale)}"
             ])
 
     # 2) 扇形
